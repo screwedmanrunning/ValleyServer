@@ -1,3 +1,204 @@
+diff --git a/src/ValleyServer/HeadlessSaveFolder.cs b/src/ValleyServer/HeadlessSaveFolder.cs
+index 8702066..33b4e92 100644
+--- a/src/ValleyServer/HeadlessSaveFolder.cs
++++ b/src/ValleyServer/HeadlessSaveFolder.cs
+@@ -1,173 +1,47 @@
+ using System;
+ using System.IO;
+ using System.Linq;
+-using System.Reflection;
+-using HarmonyLib;
+-using StardewValley;
+ 
+ namespace HeadlessServer
+ {
+     /// <summary>
+-    /// Keeps the world save slots beside the server deployment instead of the
+-    /// OS-specific per-user app-data folder the vanilla game hard-codes, so a
+-    /// server can be moved or shipped to a cloud box (where the service
+-    /// account's home directory is not where saves should live) as one
+-    /// self-contained directory tree.
+-    ///
+-    /// <see cref="StardewValley.Program.GetSavesFolder"/> in 1.6.15 is a pure
+-    /// computation over <c>Environment.GetFolderPath(ApplicationData)</c> with
+-    /// no settable field or cache, and the whole vanilla save pipeline (the
+-    /// save enumerator, the temp-file rename dance, slot existence probes, the
+-    /// load enumerator) resolves its paths through that one method. The folder
+-    /// is therefore redirected with a Harmony prefix detour - the same
+-    /// mechanism host mods use. When
+-    /// <see cref="ServerConfig.PathsSection.WorldSavesFolder"/> is empty the
+-    /// original method runs untouched and behaviour is exactly vanilla.
++    /// Keeps the game's own saves folder at &lt;server&gt;/StardewValley/Saves without patching code
++    /// (Harmony detours throw on linux-arm64).
+     /// </summary>
+     internal static class HeadlessSaveFolder
+     {
+-        /// <summary>
+-        /// Absolute folder <c>GetSavesFolder()</c> is pinned to, or null when
+-        /// the vanilla behaviour should run.
+-        /// </summary>
+-        private static string? overrideFolder;
+-
+-        /// <summary>
+-        /// The folder the game would use without the detour, captured before
+-        /// patching. Used by the shadowed-slots guard and by log lines so the
+-        /// operator can see both locations.
+-        /// </summary>
+-        public static string DefaultSavesFolder { get; private set; } = "";
+-
+-        /// <summary>True when the detour is active.</summary>
+-        public static bool IsOverrideActive => overrideFolder != null;
+-
+-        /// <summary>
+-        /// Applies <see cref="ServerConfig.PathsSection.WorldSavesFolder"/>.
+-        /// Must run before the first save or load: the vanilla load pipeline
+-        /// and every helper resolve the folder lazily on each call, so
+-        /// installing the detour early covers them all.
+-        /// </summary>
+         public static void Install()
+         {
+-            // Capture the un-redirected folder first: the guard below compares
+-            // candidate slots in both folders, and log lines report both.
+-            try
+-            {
+-                DefaultSavesFolder = StardewValley.Program.GetSavesFolder();
+-            }
+-            catch (Exception ex)
+-            {
+-                Console.WriteLine($"[HeadlessSave] Could not query the game's default saves folder: {ex.Message}");
+-            }
+-
+-            string configured = ServerConfig.Current.Paths.WorldSavesFolder;
+-            if (string.IsNullOrWhiteSpace(configured))
+-            {
+-                Console.WriteLine($"[HeadlessSave] Paths.WorldSavesFolder is empty; using the game's own saves folder: {DefaultSavesFolder}");
+-                return;
+-            }
++            string baseDir = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory);
+ 
+-            string folder = Path.IsPathRooted(configured)
+-                ? Path.GetFullPath(configured)
+-                : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, configured);
+-            Directory.CreateDirectory(folder);
+-            overrideFolder = folder;
++            // The game builds its saves path from ApplicationData, which .NET takes from
++            // XDG_CONFIG_HOME on Linux. Unset, it would be $HOME/.config.
++            if (OperatingSystem.IsLinux())
++                Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", baseDir);
+ 
+-            MethodInfo? original = typeof(StardewValley.Program).GetMethod(
+-                "GetSavesFolder", BindingFlags.Public | BindingFlags.Static);
+-            if (original == null)
+-            {
+-                // Never run half-configured: without the detour the game would
+-                // read and write the default folder while the operator believes
+-                // saves live beside the server. Fail loudly instead.
+-                Console.WriteLine("[HeadlessSave] !! StardewValley.Program.GetSavesFolder was not found in the loaded game assembly.");
+-                Console.WriteLine("[HeadlessSave] !! The saves folder cannot be redirected; refusing to start so no save");
+-                Console.WriteLine("[HeadlessSave] !! is read from or written to an unintended location.");
+-                Environment.Exit(1);
+-            }
++            string saves = StardewValley.Program.GetSavesFolder();
++            Console.WriteLine($"[HeadlessSave] World saves folder: {saves}");
++            if (HasSlots(saves))
++                return;
+ 
+-            try
++            string configured = ServerConfig.Current.Paths.WorldSavesFolder;
++            string? home = Environment.GetEnvironmentVariable("HOME");
++            var others = new[]
+             {
+-                new Harmony("ValleyServer.HeadlessSaveFolder").Patch(
+-                    original,
+-                    prefix: new HarmonyMethod(typeof(HeadlessSaveFolder), nameof(GetSavesFolderPrefix)));
+-            }
+-            catch (Exception ex)
++                string.IsNullOrWhiteSpace(configured) ? null : Path.Combine(baseDir, configured),
++                string.IsNullOrEmpty(home) ? null : Path.Combine(home, ".config", "StardewValley", "Saves")
++            };
++            foreach (string? other in others)
+             {
+-                Console.WriteLine($"[HeadlessSave] !! Installing the saves-folder detour failed: {ex}");
+-                Console.WriteLine("[HeadlessSave] !! Refusing to start rather than reading and writing the wrong folder.");
+-                Environment.Exit(1);
++                if (other != null && HasSlots(other))
++                    Console.WriteLine($"[HeadlessSave] !! Saves found in '{other}' are NOT used. Copy them into '{saves}'.");
+             }
+-
+-            Console.WriteLine($"[HeadlessSave] World saves folder override active: {overrideFolder}");
+-            Console.WriteLine($"[HeadlessSave] (Without it the game would use: {DefaultSavesFolder})");
+-
+-            EnsureNoShadowedSlots();
+-        }
+-
+-        /// <summary>Harmony prefix for <c>StardewValley.Program.GetSavesFolder</c>.</summary>
+-        private static bool GetSavesFolderPrefix(ref string __result)
+-        {
+-            if (overrideFolder == null)
+-                return true; // run the original
+-            __result = overrideFolder;
+-            return false; // skip the original
+-        }
+-
+-        /// <summary>
+-        /// Refuses to start when the redirected folder holds no slot for the
+-        /// configured farm name while the game's default folder does. Starting
+-        /// anyway would build a fresh world that later saves under the same
+-        /// farm name, silently shadowing the operator's existing progress -
+-        /// the exact data-loss-shaped surprise this server exists to prevent.
+-        /// Copying the slot folders across (or pointing
+-        /// <see cref="ServerConfig.PathsSection.WorldSavesFolder"/> at the
+-        /// default folder) resolves it.
+-        /// </summary>
+-        private static void EnsureNoShadowedSlots()
+-        {
+-            string[] redirected = FindCandidateSlots(overrideFolder!);
+-            if (redirected.Length > 0)
+-                return;
+-
+-            string[] defaults = FindCandidateSlots(DefaultSavesFolder);
+-            if (defaults.Length == 0)
+-                return; // nothing anywhere: a genuine first run on a fresh box.
+-
+-            Console.WriteLine("[HeadlessSave] !! The redirected world saves folder has no slot for the configured farm name,");
+-            Console.WriteLine($"[HeadlessSave] !! but the game's default saves folder has {defaults.Length}:");
+-            foreach (string name in defaults)
+-                Console.WriteLine($"[HeadlessSave] !!   {name}");
+-            Console.WriteLine("[HeadlessSave] !! Starting now would create a fresh world and later save it under the same farm");
+-            Console.WriteLine("[HeadlessSave] !! name, shadowing the slots above. Refusing to start. Either copy the slot");
+-            Console.WriteLine($"[HeadlessSave] !! folders into '{overrideFolder}', or set Paths.WorldSavesFolder to ''");
+-            Console.WriteLine("[HeadlessSave] !! (or to the default folder) in config.json, then start again.");
+-            Environment.Exit(1);
+         }
+ 
+-        /// <summary>
+-        /// Names the slot folders under <paramref name="savesFolder"/> that
+-        /// match the configured farm name and hold a main save file, mirroring
+-        /// the candidate filter the load path uses.
+-        /// </summary>
+-        private static string[] FindCandidateSlots(string savesFolder)
++        private static bool HasSlots(string folder)
+         {
+-            try
+-            {
+-                string prefix = SaveGame.FilterFileName(ServerConfig.Current.World.FarmName) + "_";
+-                return new DirectoryInfo(savesFolder)
+-                    .GetDirectories(prefix + "*")
+-                    .Where(d => !d.Name.Contains("_unloadable_", StringComparison.OrdinalIgnoreCase))
+-                    .Where(d => File.Exists(Path.Combine(d.FullName, d.Name)))
+-                    .OrderByDescending(d => d.LastWriteTime)
+-                    .Select(d => d.Name)
+-                    .ToArray();
+-            }
+-            catch (Exception)
+-            {
+-                return Array.Empty<string>();
+-            }
++            return Directory.Exists(folder) &&
++                   Directory.GetDirectories(folder).Any(d => File.Exists(Path.Combine(d, Path.GetFileName(d))));
+         }
+     }
+ }
 diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
 new file mode 100644
 index 0000000..d8ec5a6
@@ -285,7 +486,7 @@ index 0000000..d8ec5a6
 +    }
 +}
 diff --git a/src/ValleyServer/Program.Helpers.cs b/src/ValleyServer/Program.Helpers.cs
-index 1f456ec..e0b8815 100644
+index 1f456ec..9080953 100644
 --- a/src/ValleyServer/Program.Helpers.cs
 +++ b/src/ValleyServer/Program.Helpers.cs
 @@ -81,6 +81,7 @@ namespace HeadlessServer
@@ -359,18 +560,25 @@ index 1f456ec..e0b8815 100644
          }
  
          /// <summary>
-@@ -1766,6 +1758,10 @@ namespace HeadlessServer
+@@ -1766,6 +1758,17 @@ namespace HeadlessServer
                      return false;
  
                  slotFolderName = ServerConfig.Current.Paths.SaveSlotName;
 +                string preferred = ServerConfig.Current.Paths.WorldSave?.Trim() ?? "";
++                preferred = Path.GetFileName(preferred.TrimEnd('/'));
++                if (!string.IsNullOrWhiteSpace(slotFolderName) &&
++                    !Directory.Exists(Path.Combine(savesFolder, slotFolderName)))
++                {
++                    Console.WriteLine($"[HeadlessSave] !! Paths.SaveSlotName '{slotFolderName}' not found; ignoring it.");
++                    slotFolderName = "";
++                }
 +                if (string.IsNullOrWhiteSpace(slotFolderName) && preferred.Length > 0 &&
 +                    File.Exists(Path.Combine(savesFolder, preferred, preferred)))
 +                    slotFolderName = preferred; // written by the Android app
                  if (string.IsNullOrWhiteSpace(slotFolderName))
                  {
                      // Auto-detect: the newest slot folder for the configured farm name,
-@@ -2071,6 +2067,7 @@ namespace HeadlessServer
+@@ -2071,6 +2074,7 @@ namespace HeadlessServer
                  if (Game1.player != null && string.IsNullOrEmpty(Game1.player.slotName))
                      Game1.SetSaveName(ServerConfig.Current.World.FarmName);
                  Console.WriteLine(DescribeNewDayState("before-worldsave"));
@@ -483,3 +691,15 @@ index 8428eeb..66f7752 100644
          }
      }
  }
+diff --git a/src/ValleyServer/ValleyServer.csproj b/src/ValleyServer/ValleyServer.csproj
+index e557ab0..2736b36 100644
+--- a/src/ValleyServer/ValleyServer.csproj
++++ b/src/ValleyServer/ValleyServer.csproj
+@@ -17,7 +17,6 @@
+   </Content>
+ </ItemGroup>
+   <ItemGroup>
+-    <PackageReference Include="Lib.Harmony" Version="2.3.3" />
+   </ItemGroup>
+   <ItemGroup>
+     <Reference Include="Lidgren.Network">
