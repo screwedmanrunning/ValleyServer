@@ -1,3 +1,163 @@
+diff --git a/src/ValleyServer/HeadlessContentManager.cs b/src/ValleyServer/HeadlessContentManager.cs
+index 8943f29..c2bc399 100644
+--- a/src/ValleyServer/HeadlessContentManager.cs
++++ b/src/ValleyServer/HeadlessContentManager.cs
+@@ -5,6 +5,7 @@ using System.Collections.Generic;
+ using System.IO;
+ using System.Reflection;
+ using System.Runtime.Serialization;
++using System.Text;
+ using Microsoft.Xna.Framework;
+ using Microsoft.Xna.Framework.Content;
+ using StardewValley;
+@@ -144,11 +145,118 @@ namespace HeadlessServer
+             return _inertSpriteFont;
+         }
+ 
++        private static readonly Type? LzxDecoderStreamType =
++            typeof(ContentManager).Assembly.GetType("MonoGame.Framework.Utilities.LzxDecoderStream");
++        private static readonly Type? Lz4DecoderStreamType =
++            typeof(ContentManager).Assembly.GetType("MonoGame.Framework.Utilities.Lz4DecoderStream");
++        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Microsoft.Xna.Framework.Graphics.Texture2D> Textures =
++            new(StringComparer.OrdinalIgnoreCase);
++
++        // Furniture and other objects sync source rectangles computed from the texture size,
++        // so a placeholder size reaches clients as cut-up sprites.
++        private Microsoft.Xna.Framework.Graphics.Texture2D HeadlessTexture(string assetName)
++        {
++            return Textures.GetOrAdd(assetName.Replace('\\', '/'), _ =>
++            {
++                Point size = ReadXnbTextureDimensions(assetName);
++                var texture = CreateHeadlessAsset<Microsoft.Xna.Framework.Graphics.Texture2D>();
++                var flags = BindingFlags.Instance | BindingFlags.NonPublic;
++                typeof(Microsoft.Xna.Framework.Graphics.Texture2D).GetField("width", flags)?.SetValue(texture, size.X);
++                typeof(Microsoft.Xna.Framework.Graphics.Texture2D).GetField("height", flags)?.SetValue(texture, size.Y);
++                texture.Name = assetName;
++                return texture;
++            });
++        }
++
++        private Point ReadXnbTextureDimensions(string assetName)
++        {
++            try
++            {
++                string fullPath = ResolveAssetPath(assetName);
++                if (!File.Exists(fullPath))
++                    return new Point(1280, 1280);
++
++                using var fs = File.OpenRead(fullPath);
++                using var br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
++
++                // XNB magic ('X', 'N', 'B'), target platform, format version (5), flags, fileSize
++                if (fs.Length < 14 ||
++                    br.ReadByte() != 'X' ||
++                    br.ReadByte() != 'N' ||
++                    br.ReadByte() != 'B')
++                {
++                    return new Point(1280, 1280);
++                }
++
++                _ = br.ReadByte(); // platform
++                _ = br.ReadByte(); // version
++                byte flags = br.ReadByte();
++                int fileSize = br.ReadInt32();
++
++                Stream payloadStream = fs;
++                bool ownsPayloadStream = false;
++                if ((flags & 0x80) != 0 && LzxDecoderStreamType != null)
++                {
++                    int decompressedSize = br.ReadInt32();
++                    int compressedSize = Math.Max(0, fileSize - 14);
++                    payloadStream = (Stream)Activator.CreateInstance(
++                        LzxDecoderStreamType,
++                        new object[] { fs, decompressedSize, compressedSize })!;
++                    ownsPayloadStream = true;
++                }
++                else if ((flags & 0x40) != 0 && Lz4DecoderStreamType != null)
++                {
++                    _ = br.ReadInt32(); // decompressedSize
++                    long compressedSize = Math.Max(0, fileSize - 14);
++                    payloadStream = (Stream)Activator.CreateInstance(
++                        Lz4DecoderStreamType,
++                        new object[] { fs, compressedSize })!;
++                    ownsPayloadStream = true;
++                }
++
++                try
++                {
++                    using var pr = new BinaryReader(payloadStream, Encoding.UTF8, leaveOpen: true);
++                    int readerCount = pr.Read7BitEncodedInt();
++                    var readerNames = new string[readerCount];
++                    for (int i = 0; i < readerCount; i++)
++                    {
++                        readerNames[i] = pr.ReadString();
++                        _ = pr.ReadInt32(); // reader version
++                    }
++
++                    _ = pr.Read7BitEncodedInt(); // sharedResourceCount
++                    int primaryTypeIndex = pr.Read7BitEncodedInt();
++                    if (primaryTypeIndex >= 1 &&
++                        primaryTypeIndex <= readerCount &&
++                        readerNames[primaryTypeIndex - 1].Contains("Texture2DReader", StringComparison.Ordinal))
++                    {
++                        _ = pr.ReadInt32(); // SurfaceFormat
++                        int width = pr.ReadInt32();
++                        int height = pr.ReadInt32();
++                        if (width > 0 && height > 0)
++                            return new Point(width, height);
++                    }
++                }
++                finally
++                {
++                    if (ownsPayloadStream)
++                        payloadStream.Dispose();
++                }
++            }
++            catch (Exception ex)
++            {
++                Console.WriteLine($"[Content] Failed to read XNB dimensions for '{assetName}': {ex.Message}");
++            }
++
++            return new Point(1280, 1280);
++        }
++
+         public override T Load<T>(string assetName)
+         {
+             if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.Texture2D))
+             {
+-                return CreateHeadlessAsset<T>();
++                return (T)(object)HeadlessTexture(assetName);
+             }
+             if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
+             {
+@@ -161,7 +269,7 @@ namespace HeadlessServer
+         {
+             if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.Texture2D))
+             {
+-                return CreateHeadlessAsset<T>();
++                return (T)(object)HeadlessTexture(assetName);
+             }
+             if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
+             {
+@@ -174,7 +282,7 @@ namespace HeadlessServer
+         {
+             if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.Texture2D))
+             {
+-                return CreateHeadlessAsset<T>();
++                return (T)(object)HeadlessTexture(File.Exists(ResolveAssetPath(localizedAssetName)) ? localizedAssetName : baseAssetName);
+             }
+             if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
+             {
+@@ -185,8 +293,7 @@ namespace HeadlessServer
+ 
+         public override bool DoesAssetExist<T>(string assetName)
+         {
+-            if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.Texture2D) ||
+-                typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
++            if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
+             {
+                 return true;
+             }
 diff --git a/src/ValleyServer/HeadlessSaveFolder.cs b/src/ValleyServer/HeadlessSaveFolder.cs
 index 8702066..33b4e92 100644
 --- a/src/ValleyServer/HeadlessSaveFolder.cs
@@ -201,21 +361,24 @@ index 8702066..33b4e92 100644
  }
 diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
 new file mode 100644
-index 0000000..d8ec5a6
+index 0000000..3a71137
 --- /dev/null
 +++ b/src/ValleyServer/Program.Fixes.cs
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,468 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
 +using System.Runtime.InteropServices;
++using Lidgren.Network;
 +using Microsoft.Xna.Framework;
++using Microsoft.Xna.Framework.Graphics;
 +using Netcode;
 +using StardewValley;
 +using StardewValley.Buildings;
 +using StardewValley.Locations;
 +using StardewValley.Network;
 +using StardewValley.Objects;
++using StardewValley.SaveSerialization;
 +
 +namespace HeadlessServer
 +{
@@ -244,10 +407,19 @@ index 0000000..d8ec5a6
 +        private static void PrepareWorldForClients()
 +        {
 +            BindFarmhandsToHostTeam();
++            EnsureFarmhandsHaveCabins();
 +            ApplyWalletMode();
++            Console.WriteLine($"[Furniture] Fixed the sprite rectangle of {RepairFurnitureRects()} item(s).");
 +            RestoreStarterFurniture(includePartial: false);
 +            try { Game1.AddNPCs(); } // a freshly generated world never ran this
 +            catch (Exception ex) { Console.WriteLine($"[NPC] AddNPCs failed: {ex}"); }
++            foreach (NPC npc in Utility.getAllCharacters())
++            {
++                if (npc == null || !npc.IsVillager)
++                    continue;
++                try { npc.reloadSprite(true); } // redo appearance choice with honest asset checks
++                catch (Exception ex) { Console.WriteLine($"[NPC] {npc.Name}: {ex.Message}"); }
++            }
 +            RepairNpcSprites();
 +            interiorsInitialized = true;
 +        }
@@ -401,32 +573,208 @@ index 0000000..d8ec5a6
 +            return restored;
 +        }
 +
-+        /// <summary>Clients draw an NPC from the synced sprite texture name; refill empty ones.</summary>
++        /// <summary>Clients draw an NPC from the synced sprite texture name and size.</summary>
 +        private static int RepairNpcSprites()
 +        {
 +            int repaired = 0;
-+            foreach (NPC npc in Utility.getAllCharacters())
++            Utility.ForEachLocation(location =>
 +            {
-+                if (npc == null || !npc.IsVillager || !string.IsNullOrEmpty(npc.Sprite?.textureName.Value))
++                repaired += RepairNpcSprites(location);
++                return true;
++            }, includeInteriors: true, includeGenerated: true);
++            if (repaired > 0)
++                Console.WriteLine($"[NPC] Repaired {repaired} sprite(s).");
++            return repaired;
++        }
++
++        private static int RepairNpcSprites(GameLocation location)
++        {
++            int repaired = 0;
++            foreach (NPC npc in location.characters.ToList())
++            {
++                if (npc == null || !npc.IsVillager)
 +                    continue;
 +                try
 +                {
-+                    npc.reloadSprite(true);
-+                    if (string.IsNullOrEmpty(npc.Sprite?.textureName.Value))
-+                        npc.Sprite = new AnimatedSprite("Characters\\" + npc.getTextureName(), 0, 16, 32);
-+                    if (string.IsNullOrEmpty(npc.Sprite.textureName.Value))
-+                        Console.WriteLine($"[NPC] {npc.Name}: no sprite texture; check the Content folder.");
-+                    else
-+                        repaired++;
++                    string? asset = npc.Sprite?.textureName.Value;
++                    if (!string.IsNullOrEmpty(asset) && npc.Sprite!.SpriteWidth > 0 && npc.Sprite.SpriteHeight > 0 &&
++                        Game1.content.DoesAssetExist<Texture2D>(asset))
++                        continue;
++
++                    string fallback = "Characters\\" + npc.getTextureName();
++                    if (!Game1.content.DoesAssetExist<Texture2D>(fallback))
++                    {
++                        Console.WriteLine($"[NPC] {npc.Name}: '{fallback}' is missing from Content.");
++                        continue;
++                    }
++                    int width = npc.Sprite?.SpriteWidth > 0 ? npc.Sprite.SpriteWidth : 16;
++                    int height = npc.Sprite?.SpriteHeight > 0 ? npc.Sprite.SpriteHeight : 32;
++                    npc.Sprite = new AnimatedSprite(fallback, 0, width, height);
++                    repaired++;
 +                }
 +                catch (Exception ex)
 +                {
 +                    Console.WriteLine($"[NPC] {npc.Name}: {ex.Message}");
 +                }
 +            }
-+            if (repaired > 0)
-+                Console.WriteLine($"[NPC] Repaired {repaired} sprite(s).");
 +            return repaired;
++        }
++
++        /// <summary>Door state and NPC sprites must be right before a location is serialized to a client.</summary>
++        private static void PrepareLocationForClient(GameLocation location)
++        {
++            location.hostSetup(); // fills interiorDoors while nobody is inside
++            RepairNpcSprites(location);
++            foreach (NPC npc in location.characters)
++            {
++                if (npc != null && npc.IsVillager)
++                    Console.WriteLine($"[NPC] {location.NameOrUniqueName}: {npc.Name} tile={npc.TilePoint} " +
++                        $"texture={npc.Sprite?.textureName.Value} size={npc.Sprite?.SpriteWidth}x{npc.Sprite?.SpriteHeight} " +
++                        $"invisible={npc.IsInvisible}");
++            }
++        }
++
++        /// <summary>Same messages and order as vanilla GameServer before the server introduction.</summary>
++        private static void SendJoinLocations(Farmer farmer, NetServer server, NetConnection connection, Multiplayer multiplayer)
++        {
++            void Send(GameLocation location, bool forceCurrent)
++            {
++                PrepareLocationForClient(location);
++                byte[] bytes = WriteObjectFullBytes(multiplayer.locationRoot(location), farmer.UniqueMultiplayerID);
++                var message = new OutgoingMessage(3, Game1.player.UniqueMultiplayerID, new object[] { forceCurrent, bytes });
++                NetOutgoingMessage packet = server.CreateMessage();
++                MockLidgrenMessageUtils.WriteMessage(message, packet);
++                server.SendMessage(packet, connection, NetDeliveryMethod.ReliableOrdered);
++            }
++
++            foreach (GameLocation location in Game1.locations.ToList())
++            {
++                if (multiplayer.isAlwaysActiveLocation(location))
++                    Send(location, false);
++            }
++
++            string left = farmer.disconnectLocation.Value;
++            string slept = farmer.lastSleepLocation.Value;
++            if (farmer.disconnectDay.Value == Game1.MasterPlayer.stats.DaysPlayed && !string.IsNullOrEmpty(left))
++            {
++                if (Game1.getLocationFromName(left) is GameLocation there && !multiplayer.isAlwaysActiveLocation(there))
++                    Send(there, true);
++            }
++            else if (!string.IsNullOrEmpty(slept) && Game1.getLocationFromName(slept) is GameLocation bedroom &&
++                     !multiplayer.isAlwaysActiveLocation(bedroom))
++            {
++                Send(bedroom, true);
++            }
++        }
++
++        /// <summary>
++        /// The client trusts homeLocation from the farmhand list (spawn point, mailbox, letters),
++        /// so every saved character needs its own cabin before the list is sent.
++        /// </summary>
++        private static void EnsureFarmhandsHaveCabins()
++        {
++            foreach (Farmer farmhand in savedFarmhandCatalog.Values.ToList())
++            {
++                if (farmhand == null || !farmhand.isCustomized.Value ||
++                    Game1.otherFarmers.ContainsKey(farmhand.UniqueMultiplayerID))
++                    continue;
++                try
++                {
++                    long id = farmhand.UniqueMultiplayerID;
++                    bool hadCabin = Game1.getLocationFromName(farmhand.homeLocation.Value ?? "FarmHouse") is Cabin;
++                    farmhand.teamRoot = Game1.player.teamRoot;
++                    var data = Game1.netWorldState.Value.farmhandData;
++                    if (!data.ContainsKey(id))
++                        data[id] = new Farmer { UniqueMultiplayerID = id };
++
++                    if (!Game1.netWorldState.Value.TryAssignFarmhandHome(farmhand) ||
++                        Game1.getLocationFromName(farmhand.homeLocation.Value) is not Cabin home)
++                    {
++                        Console.WriteLine($"[Cabin] No free cabin for {farmhand.Name}; build one with Robin.");
++                        continue;
++                    }
++
++                    if (!hadCabin || farmhand.lastSleepLocation.Value == "FarmHouse")
++                    {
++                        farmhand.lastSleepLocation.Value = home.NameOrUniqueName;
++                        farmhand.lastSleepPoint.Value = home.GetPlayerBedSpot();
++                        farmhand.disconnectDay.Value = -1;
++                        Console.WriteLine($"[Cabin] {farmhand.Name} now lives in {home.NameOrUniqueName}.");
++                    }
++                    SnapshotFarmhand(new NetFarmerRoot(farmhand) { Serializer = SaveSerializer.GetSerializer(typeof(Farmer)) });
++                }
++                catch (Exception ex)
++                {
++                    Console.WriteLine($"[Cabin] {farmhand.Name}: {ex.Message}");
++                }
++            }
++        }
++
++        /// <summary>Offers each cabin's unclaimed farmhand, as vanilla does. Returns the number of cabins.</summary>
++        private static int AddCabinSlots(List<Farmer> available, int max, string version)
++        {
++            int cabins = 0;
++            foreach (Building building in Game1.getFarm().buildings)
++            {
++                if (building.GetIndoors() is not Cabin cabin)
++                    continue;
++                cabins++;
++                if (!cabin.HasOwner)
++                    cabin.CreateFarmhand();
++
++                Farmer? owner = cabin.owner;
++                if (owner == null || !owner.isUnclaimedFarmhand || available.Count >= max)
++                    continue;
++                if (clientConnections.TryGetValue(owner.UniqueMultiplayerID, out var connection) &&
++                    connection.Status == NetConnectionStatus.Connected)
++                    continue; // someone is creating this character right now
++
++                owner.teamRoot = Game1.player.teamRoot;
++                owner.homeLocation.Value = cabin.NameOrUniqueName;
++                owner.gameVersion = Game1.version ?? version;
++                GiveStarterParsnipSeeds(owner);
++                available.Add(owner);
++            }
++            return cabins;
++        }
++
++        /// <summary>Redoes rectangles saved while the server pretended every texture was 1280x1280.</summary>
++        private static int RepairFurnitureRects()
++        {
++            int repaired = 0;
++            Utility.ForEachLocation(location =>
++            {
++                foreach (Furniture furniture in location.furniture.ToList())
++                    repaired += RepairFurniture(furniture);
++                return true;
++            }, includeInteriors: true, includeGenerated: true);
++            return repaired;
++        }
++
++        private static int RepairFurniture(Furniture furniture)
++        {
++            int count = 0;
++            try
++            {
++                Rectangle expected = Furniture.GetDefaultSourceRect(furniture.ItemId);
++                if (expected.Width > 0 && expected.Height > 0 && furniture.defaultSourceRect.Value != expected)
++                {
++                    int rotation = furniture.currentRotation.Value;
++                    bool on = furniture.isOn.Value;
++                    furniture.InitializeAtTile(furniture.TileLocation);
++                    furniture.currentRotation.Value = rotation;
++                    furniture.updateRotation();
++                    furniture.isOn.Value = on;
++                    count++;
++                }
++                if (furniture.heldObject.Value is Furniture held)
++                    count += RepairFurniture(held);
++            }
++            catch (Exception ex)
++            {
++                Console.WriteLine($"[Furniture] {furniture.ItemId}: {ex.Message}");
++            }
++            return count;
 +        }
 +
 +        /// <summary>Returns the "!command" in a public chat message, leaving the reader where it was.</summary>
@@ -587,7 +935,7 @@ index 1f456ec..9080953 100644
                  int steps = 0;
                  while (saver != null && saver.MoveNext())
 diff --git a/src/ValleyServer/Program.cs b/src/ValleyServer/Program.cs
-index 270ecf1..8598258 100644
+index 270ecf1..f39643a 100644
 --- a/src/ValleyServer/Program.cs
 +++ b/src/ValleyServer/Program.cs
 @@ -710,6 +710,8 @@ namespace HeadlessServer
@@ -607,7 +955,25 @@ index 270ecf1..8598258 100644
              Console.CancelKeyPress += (_, e) =>
              {
                  // Ctrl+C takes the same graceful path as the stop command, so an
-@@ -907,7 +910,13 @@ namespace HeadlessServer
+@@ -784,6 +787,7 @@ namespace HeadlessServer
+                                 Console.WriteLine($"Current clientConnections keys: {string.Join(", ", clientConnections.Keys)}");
+                                 Console.WriteLine($"Current Game1.otherFarmers.Roots keys: {string.Join(", ", Game1.otherFarmers.Roots.Keys)}");
+                                 
++                                EnsureFarmhandsHaveCabins();
+                                 var availableList = new List<Farmer>();
+                                 
+                                 // Add all saved farmhands (from the selection catalog) that are customized
+@@ -814,7 +818,8 @@ namespace HeadlessServer
+ 
+                                 // Add a "New Farmhand" slot while the selection list is below
+                                 // the configured farmhand limit.
+-                                if (availableList.Count < worldConfig.MaxFarmhands)
++                                if (AddCabinSlots(availableList, worldConfig.MaxFarmhands, targetVersion) == 0 &&
++                                    availableList.Count < worldConfig.MaxFarmhands) // farm with no cabins at all
+                                 {
+                                     long newId = 11111111L;
+                                     while (savedFarmhandCatalog.ContainsKey(newId) || availableList.Any(f => f.UniqueMultiplayerID == newId))
+@@ -907,7 +912,13 @@ namespace HeadlessServer
                                      }
                                      else
                                      {
@@ -621,7 +987,7 @@ index 270ecf1..8598258 100644
                                          Console.WriteLine($"Removed online farmhand {idToRemove}; kept in selection catalog.");
                                      }
  
-@@ -1005,7 +1014,8 @@ namespace HeadlessServer
+@@ -1005,7 +1016,8 @@ namespace HeadlessServer
                                           // (host and clients alike) would return null without this entry,
                                           // so drops could never be assigned or picked up. The entry is
                                           // synced to all clients through the netWorldState delta.
@@ -631,7 +997,7 @@ index 270ecf1..8598258 100644
                                           Console.WriteLine($"Registered farmhand {newClientId} in world state farmhandData (Message 2).");
  
                                           // Ensure the farmhand is bound to a cabin before any spawn/pass-out handling.
-@@ -1016,6 +1026,10 @@ namespace HeadlessServer
+@@ -1016,6 +1028,10 @@ namespace HeadlessServer
                                           // home throws KeyNotFoundException inside Farmer.hasPet -> checkForEvents
                                           // and kills festival entry. Repoint it now that the farmer is registered.
                                           RepairFarmerHomeLocations();
@@ -642,7 +1008,53 @@ index 270ecf1..8598258 100644
  
  
                                           // A transport-level Connected status isn't an active player yet. Only
-@@ -1164,7 +1178,10 @@ namespace HeadlessServer
+@@ -1033,6 +1049,9 @@ namespace HeadlessServer
+                                              Console.WriteLine($"[HeadlessClock] Resumed: first active farmhand {newClientId} completed handshake.");
+                                          }
+ 
++                                         // Vanilla order: the client runs its wake-up logic on the introduction, so maps go first.
++                                         SendJoinLocations(clientFarmer, server, inc.SenderConnection, multiplayer!);
++
+                                          // Send ServerIntroduction (Message 1)
+                                          Console.WriteLine("Sending ServerIntroduction (Message 1)...");
+                                          byte[] hostBytes = WriteObjectFullBytes(Game1.serverHost, newClientId);
+@@ -1045,26 +1064,6 @@ namespace HeadlessServer
+                                          server.SendMessage(netIntroMsg, inc.SenderConnection, NetDeliveryMethod.ReliableOrdered);
+                                          Console.WriteLine("Sent ServerIntroduction!");
+ 
+-                                         // Send LocationIntroduction (Message 3) for "Farm" location with force_current = true
+-                                         Console.WriteLine("Sending LocationIntroduction (Message 3)...");
+-                                         var location = Game1.getLocationFromName("Farm");
+-                                         // CRITICAL: send the location's canonical multiplayer root (the one the
+-                                         // tick's UpdateLate -> broadcastLocationDeltas serializes), never a fresh
+-                                         // NetRoot wrapping the same GameLocation. A throwaway root desynchronizes
+-                                         // the client: server-side deltas (weed removal, debris target assignment,
+-                                         // placements) target the canonical root while the client holds the
+-                                         // temporary one, so world changes never reach it and its own edits are
+-                                         // never reconciled with the host's authoritative copy.
+-                                         NetRoot<GameLocation> locRoot = (location == null ? null : multiplayer?.locationRoot(location))
+-                                             ?? throw new InvalidOperationException($"Location '{location?.NameOrUniqueName ?? "Farm"}' has no multiplayer NetRoot.");
+-                                         byte[] locationBytes = WriteObjectFullBytes(locRoot, newClientId);
+-
+-                                         var locMsg = new OutgoingMessage(3, Game1.player.UniqueMultiplayerID, new object[] { true, locationBytes });
+-                                         var netLocMsg = server.CreateMessage();
+-                                         MockLidgrenMessageUtils.WriteMessage(locMsg, netLocMsg);
+-                                         server.SendMessage(netLocMsg, inc.SenderConnection, NetDeliveryMethod.ReliableOrdered);
+-                                         Console.WriteLine("Sent LocationIntroduction!");
+-
+                                          // Introduce new client to existing clients, and vice versa
+                                          foreach (var rootKvp in Game1.otherFarmers.Roots)
+                                          {
+@@ -1117,7 +1116,7 @@ namespace HeadlessServer
+                                                 GameLocation location = Game1.RequireLocation(name, isStructure);
+                                                 if (Game1.IsMasterGame)
+                                                 {
+-                                                    location.hostSetup();
++                                                    PrepareLocationForClient(location);
+                                                 }
+                                                 farmer.currentLocation = location;
+                                                 farmer.Position = new Vector2(x * 64, y * 64 - (farmer.Sprite.getHeight() - 32) + 16);
+@@ -1164,7 +1163,10 @@ namespace HeadlessServer
                                              }
                                              else if (incomingMsg.MessageType != 19)
                                              {
@@ -653,7 +1065,7 @@ index 270ecf1..8598258 100644
                                                  if (incomingMsg.MessageType is 14 or 31)
                                                      Console.WriteLine(DescribeNewDayState("after-recv"));
                                              }
-@@ -1319,6 +1336,10 @@ namespace HeadlessServer
+@@ -1319,6 +1321,10 @@ namespace HeadlessServer
                                   PumpPendingFarmhandRegistrations();
                                   FlushPendingCustomizationSaves();
                                   DropStaleDeferredOvernightMessages();
