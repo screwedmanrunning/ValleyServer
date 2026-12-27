@@ -1,5 +1,5 @@
 diff --git a/src/ValleyServer/HeadlessContentManager.cs b/src/ValleyServer/HeadlessContentManager.cs
-index 8943f29..c2bc399 100644
+index 8943f29..b09725b 100644
 --- a/src/ValleyServer/HeadlessContentManager.cs
 +++ b/src/ValleyServer/HeadlessContentManager.cs
 @@ -5,6 +5,7 @@ using System.Collections.Generic;
@@ -10,7 +10,30 @@ index 8943f29..c2bc399 100644
  using Microsoft.Xna.Framework;
  using Microsoft.Xna.Framework.Content;
  using StardewValley;
-@@ -144,11 +145,118 @@ namespace HeadlessServer
+@@ -65,6 +66,11 @@ namespace HeadlessServer
+ 
+         private string ResolveAssetPath(string assetName)
+         {
++            if (assetName == null)
++                throw new ContentLoadException("Asset name is null.");
++            string rootDirectory = string.IsNullOrEmpty(_CachedContentRoot)
++                ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Content")
++                : _CachedContentRoot;
+             string suffix = assetName;
+             if (suffix.StartsWith("Content/", StringComparison.OrdinalIgnoreCase) ||
+                 suffix.StartsWith("Content\\", StringComparison.OrdinalIgnoreCase))
+@@ -79,8 +85,8 @@ namespace HeadlessServer
+                            .Replace('/', Path.DirectorySeparatorChar)
+                            .TrimStart(Path.DirectorySeparatorChar);
+ 
+-            string path = Path.GetFullPath(Path.Combine(_CachedContentRoot, suffix));
+-            string root = Path.GetFullPath(_CachedContentRoot)
++            string path = Path.GetFullPath(Path.Combine(rootDirectory, suffix));
++            string root = Path.GetFullPath(rootDirectory)
+                 .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+             StringComparison pathComparison = OperatingSystem.IsWindows()
+                 ? StringComparison.OrdinalIgnoreCase
+@@ -144,11 +150,120 @@ namespace HeadlessServer
              return _inertSpriteFont;
          }
  
@@ -25,6 +48,8 @@ index 8943f29..c2bc399 100644
 +        // so a placeholder size reaches clients as cut-up sprites.
 +        private Microsoft.Xna.Framework.Graphics.Texture2D HeadlessTexture(string assetName)
 +        {
++            if (string.IsNullOrWhiteSpace(assetName))
++                return CreateHeadlessAsset<Microsoft.Xna.Framework.Graphics.Texture2D>();
 +            return Textures.GetOrAdd(assetName.Replace('\\', '/'), _ =>
 +            {
 +                Point size = ReadXnbTextureDimensions(assetName);
@@ -130,7 +155,7 @@ index 8943f29..c2bc399 100644
              }
              if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
              {
-@@ -161,7 +269,7 @@ namespace HeadlessServer
+@@ -161,7 +276,7 @@ namespace HeadlessServer
          {
              if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.Texture2D))
              {
@@ -139,21 +164,29 @@ index 8943f29..c2bc399 100644
              }
              if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
              {
-@@ -174,7 +282,7 @@ namespace HeadlessServer
+@@ -174,7 +289,9 @@ namespace HeadlessServer
          {
              if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.Texture2D))
              {
 -                return CreateHeadlessAsset<T>();
-+                return (T)(object)HeadlessTexture(File.Exists(ResolveAssetPath(localizedAssetName)) ? localizedAssetName : baseAssetName);
++                return (T)(object)HeadlessTexture(!string.IsNullOrEmpty(localizedAssetName) && File.Exists(ResolveAssetPath(localizedAssetName))
++                    ? localizedAssetName
++                    : baseAssetName);
              }
              if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
              {
-@@ -185,8 +293,7 @@ namespace HeadlessServer
+@@ -185,8 +302,13 @@ namespace HeadlessServer
  
          public override bool DoesAssetExist<T>(string assetName)
          {
 -            if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.Texture2D) ||
 -                typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
++            // new Farmer() builds FarmerSprite(null), which asks for a texture with no name.
++            if (string.IsNullOrWhiteSpace(assetName))
++            {
++                return false;
++            }
++
 +            if (typeof(T) == typeof(Microsoft.Xna.Framework.Graphics.SpriteFont))
              {
                  return true;
