@@ -5,6 +5,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout your repo (for patch file)
+        uses: actions/checkout@v4
+
       - name: Checkout v3.0.3 source code
         uses: actions/checkout@v4
         with:
@@ -16,16 +19,11 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Download patch from your repo
-        run: |
-          curl -fL -o /tmp/valleyserver-fixes.patch \
-            https://raw.githubusercontent.com/screwedsmanrunning/ValleyServer/main/valleyserver-fixes.patch
-          ls -la /tmp/valleyserver-fixes.patch
-
       - name: Apply patch
         run: |
+          ls -la valleyserver-fixes.patch
           cd source
-          git apply --verbose /tmp/valleyserver-fixes.patch
+          git apply --verbose ../valleyserver-fixes.patch
 
       - name: Game content
         run: |
