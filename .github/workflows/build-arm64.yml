@@ -19,6 +19,7 @@ jobs:
       - name: Apply patch
         run: |
           cd source
+          # O patch está na raiz do seu repositório, um nível acima da pasta 'source'
           git apply --verbose ../valleyserver-fixes.patch
 
       - name: Game content
