@@ -1,0 +1,485 @@
+diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
+new file mode 100644
+index 0000000..d8ec5a6
+--- /dev/null
++++ b/src/ValleyServer/Program.Fixes.cs
+@@ -0,0 +1,280 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Runtime.InteropServices;
++using Microsoft.Xna.Framework;
++using Netcode;
++using StardewValley;
++using StardewValley.Buildings;
++using StardewValley.Locations;
++using StardewValley.Network;
++using StardewValley.Objects;
++
++namespace HeadlessServer
++{
++    /// <summary>Farmhand persistence, wallets, cabins, NPCs, signals and in-game chat commands.</summary>
++    partial class Program
++    {
++        private static bool interiorsInitialized;
++        private static PosixSignalRegistration[]? terminationSignals;
++
++        private static void RegisterTerminationSignals()
++        {
++            void Handle(PosixSignalContext context)
++            {
++                context.Cancel = true; // the main loop saves and exits
++                RequestGracefulShutdown($"signal {context.Signal}");
++            }
++
++            terminationSignals = new[]
++            {
++                PosixSignalRegistration.Create(PosixSignal.SIGTERM, Handle),
++                PosixSignalRegistration.Create(PosixSignal.SIGHUP, Handle)
++            };
++        }
++
++        /// <summary>Runs once, after the world exists and before clients can connect.</summary>
++        private static void PrepareWorldForClients()
++        {
++            BindFarmhandsToHostTeam();
++            ApplyWalletMode();
++            RestoreStarterFurniture(includePartial: false);
++            try { Game1.AddNPCs(); } // a freshly generated world never ran this
++            catch (Exception ex) { Console.WriteLine($"[NPC] AddNPCs failed: {ex}"); }
++            RepairNpcSprites();
++            interiorsInitialized = true;
++        }
++
++        /// <summary>Every farmer must use the host's FarmerTeam, as Multiplayer.addPlayer does.</summary>
++        private static void BindFarmhandsToHostTeam()
++        {
++            foreach (Farmer farmhand in Game1.netWorldState.Value.farmhandData.Values)
++                farmhand.teamRoot = Game1.player.teamRoot;
++            foreach (Farmer farmhand in Game1.otherFarmers.Values)
++                farmhand.teamRoot = Game1.player.teamRoot;
++        }
++
++        /// <summary>
++        /// farmhandData is what the world save writes. It must hold a COPY of the online farmer:
++        /// sharing the live object moves it out of its own NetRoot.
++        /// </summary>
++        private static void SnapshotFarmhand(NetRoot<Farmer> root)
++        {
++            long id = root.Value.UniqueMultiplayerID;
++            var data = Game1.netWorldState.Value.farmhandData;
++            if (!data.ContainsKey(id))
++                data[id] = new Farmer { UniqueMultiplayerID = id };
++            root.CloneInto(data.FieldDict[id]);
++            data[id].teamRoot = Game1.player.teamRoot;
++        }
++
++        private static void SnapshotOnlineFarmhands()
++        {
++            foreach (NetRoot<Farmer> root in Game1.otherFarmers.Roots.Values.ToList())
++            {
++                if (root.Value == null || !root.Value.isCustomized.Value)
++                    continue;
++                try { SnapshotFarmhand(root); }
++                catch (Exception ex) { Console.WriteLine($"[HeadlessSave] !! Could not snapshot farmhand: {ex}"); }
++            }
++            BindFarmhandsToHostTeam(); // the "money" XML field is read through teamRoot
++        }
++
++        /// <summary>Same order as the client's BedFurniture.ApplyWakeUpPosition.</summary>
++        private static void PlaceAtClientSpawnPoint(Farmer farmer)
++        {
++            string disconnectName = farmer.disconnectLocation.Value;
++            if (farmer.disconnectDay.Value == Game1.MasterPlayer.stats.DaysPlayed &&
++                !string.IsNullOrEmpty(disconnectName) &&
++                Game1.getLocationFromName(disconnectName) is GameLocation disconnected)
++            {
++                farmer.currentLocation = disconnected;
++                farmer.Position = farmer.disconnectPosition.Value;
++                return;
++            }
++
++            string sleepName = farmer.lastSleepLocation.Value;
++            if (!string.IsNullOrEmpty(sleepName) && Game1.isLocationAccessible(sleepName) &&
++                Game1.getLocationFromName(sleepName) is GameLocation slept)
++            {
++                Point point = farmer.lastSleepPoint.Value;
++                farmer.currentLocation = slept;
++                farmer.Position = new Vector2(point.X * 64f, point.Y * 64f);
++                return;
++            }
++
++            if (Game1.getLocationFromName(farmer.homeLocation.Value) is FarmHouse home)
++            {
++                Point bed = home.GetPlayerBedSpot();
++                farmer.currentLocation = home;
++                farmer.Position = new Vector2(bed.X * 64f, bed.Y * 64f);
++            }
++        }
++
++        /// <summary>Applies World.SeparateWallets. The invisible host never receives a share.</summary>
++        private static void ApplyWalletMode()
++        {
++            bool? wanted = ServerConfig.Current.World.SeparateWallets;
++            FarmerTeam team = Game1.player.team;
++            if (wanted == null || wanted.Value == team.useSeparateWallets.Value)
++                return;
++
++            List<Farmer> players = Game1.getAllFarmers()
++                .Where(f => f.UniqueMultiplayerID != Game1.player.UniqueMultiplayerID && !f.isUnclaimedFarmhand)
++                .ToList();
++
++            if (wanted.Value)
++            {
++                int share = players.Count > 0 ? team.money.Value / players.Count : 0;
++                team.useSeparateWallets.Value = true;
++                foreach (Farmer player in players)
++                    team.SetIndividualMoney(player, share);
++                if (players.Count > 0)
++                    team.SetIndividualMoney(Game1.player, 0);
++            }
++            else
++            {
++                if (players.Count > 0)
++                    team.money.Value = players.Sum(f => team.GetIndividualMoney(f));
++                team.useSeparateWallets.Value = false;
++            }
++            Console.WriteLine($"[Wallet] Mode: {(wanted.Value ? "separate" : "shared")}.");
++        }
++
++        /// <summary>
++        /// Copies missing starter furniture from a freshly built vanilla cabin. Automatic runs fix, once,
++        /// cabins with only a bed (or bed plus the old fallback fireplace/TV); !furniture also tops up others.
++        /// </summary>
++        private static int RestoreStarterFurniture(bool includePartial)
++        {
++            const string checkedKey = "ValleyServer/StarterFurnitureChecked";
++            int restored = 0;
++            foreach (Building building in Game1.getFarm().buildings)
++            {
++                if (building.GetIndoors() is not Cabin cabin || cabin.upgradeLevel > 0)
++                    continue;
++
++                if (!includePartial)
++                {
++                    if (cabin.modData.ContainsKey(checkedKey))
++                        continue;
++                    if (cabin.furniture.Any(f => f is not BedFurniture &&
++                            f.QualifiedItemId != "(F)1792" && f.QualifiedItemId != "(F)1468"))
++                    {
++                        cabin.modData[checkedKey] = "1"; // already furnished
++                        continue;
++                    }
++                }
++
++                try
++                {
++                    var template = new Cabin(cabin.mapPath.Value);
++                    List<string> present = cabin.furniture.Select(f => f.QualifiedItemId).ToList();
++                    int added = 0;
++                    foreach (Furniture item in template.furniture.ToList())
++                    {
++                        if (item is BedFurniture ||
++                            present.Remove(item.QualifiedItemId) ||
++                            (item is TV && cabin.furniture.Any(f => f is TV)) ||
++                            cabin.GetFurnitureAt(item.TileLocation) != null)
++                            continue;
++                        template.furniture.Remove(item);
++                        cabin.furniture.Add(item);
++                        added++;
++                    }
++                    cabin.modData[checkedKey] = "1";
++                    restored += added;
++                    Console.WriteLine($"[Furniture] {cabin.NameOrUniqueName}: added {added} (template has {template.furniture.Count + added}).");
++                }
++                catch (Exception ex)
++                {
++                    Console.WriteLine($"[Furniture] {cabin.NameOrUniqueName} failed: {ex}");
++                }
++            }
++            return restored;
++        }
++
++        /// <summary>Clients draw an NPC from the synced sprite texture name; refill empty ones.</summary>
++        private static int RepairNpcSprites()
++        {
++            int repaired = 0;
++            foreach (NPC npc in Utility.getAllCharacters())
++            {
++                if (npc == null || !npc.IsVillager || !string.IsNullOrEmpty(npc.Sprite?.textureName.Value))
++                    continue;
++                try
++                {
++                    npc.reloadSprite(true);
++                    if (string.IsNullOrEmpty(npc.Sprite?.textureName.Value))
++                        npc.Sprite = new AnimatedSprite("Characters\\" + npc.getTextureName(), 0, 16, 32);
++                    if (string.IsNullOrEmpty(npc.Sprite.textureName.Value))
++                        Console.WriteLine($"[NPC] {npc.Name}: no sprite texture; check the Content folder.");
++                    else
++                        repaired++;
++                }
++                catch (Exception ex)
++                {
++                    Console.WriteLine($"[NPC] {npc.Name}: {ex.Message}");
++                }
++            }
++            if (repaired > 0)
++                Console.WriteLine($"[NPC] Repaired {repaired} sprite(s).");
++            return repaired;
++        }
++
++        /// <summary>Returns the "!command" in a public chat message, leaving the reader where it was.</summary>
++        private static string? ReadChatCommand(IncomingMessage message)
++        {
++            long start = message.Reader.BaseStream.Position;
++            try
++            {
++                long recipient = message.Reader.ReadInt64();
++                message.Reader.ReadEnum<LocalizedContentManager.LanguageCode>();
++                string text = message.Reader.ReadString().Trim().ToLowerInvariant();
++                return recipient == Multiplayer.AllPlayers && text.StartsWith('!') ? text : null;
++            }
++            finally
++            {
++                message.Reader.BaseStream.Position = start;
++            }
++        }
++
++        private static void RunChatCommand(string command)
++        {
++            if (!ServerConfig.Current.World.ChatCommands)
++                return;
++
++            string reply;
++            switch (command)
++            {
++                case "!save":
++                    ForceWorldSave();
++                    reply = "Salvamento executado (veja o log).";
++                    break;
++                case "!stop":
++                    reply = "Salvando e desligando o servidor...";
++                    break;
++                case "!furniture":
++                    reply = $"Móveis restaurados: {RestoreStarterFurniture(includePartial: true)}.";
++                    break;
++                case "!npcs":
++                    reply = $"NPCs corrigidos: {RepairNpcSprites()}.";
++                    break;
++                case "!sync":
++                    Game1.player.teamRoot.MarkReassigned(); // next UpdateLate sends absolute values
++                    reply = "Carteira sincronizada.";
++                    break;
++                default:
++                    return;
++            }
++
++            var message = new OutgoingMessage(21, Game1.player,
++                @"Strings\UI:Chat_UserNotificationMessageFormat", false, string.Empty, 1, reply);
++            foreach (long id in clientConnections.Keys)
++                Game1.server.sendMessage(id, message);
++
++            if (command == "!stop")
++                RequestGracefulShutdown("chat command !stop");
++        }
++    }
++}
+diff --git a/src/ValleyServer/Program.Helpers.cs b/src/ValleyServer/Program.Helpers.cs
+index 1f456ec..e0b8815 100644
+--- a/src/ValleyServer/Program.Helpers.cs
++++ b/src/ValleyServer/Program.Helpers.cs
+@@ -81,6 +81,7 @@ namespace HeadlessServer
+         {
+             foreach (var building in farm.buildings)
+             {
++                if (!interiorsInitialized || building.GetIndoors() == null) // reloading replaces interiors
+                 try { building.load(); } catch (Exception ex) { Console.WriteLine($"[FarmInit] Failed to load {building.buildingType.Value}: {ex.Message}"); }
+                 if (building.GetIndoors() is FarmHouse house)
+                 {
+@@ -89,23 +90,6 @@ namespace HeadlessServer
+                         house.furniture.Add(new BedFurniture(BedFurniture.DEFAULT_BED_INDEX, new Vector2(9f, 8f)));
+                         Console.WriteLine($"[FarmInit] Added fallback bed to {house.NameOrUniqueName}.");
+                     }
+-                    // Cabin interiors end up nearly empty in the headless path, leaving
+-                    // players a bare room. Furnish the vanilla cabin basics.
+-                    if (house.furniture.Count <= 2)
+-                    {
+-                        try
+-                        {
+-                            // Vanilla cabin interior is minimal: a bed plus a fireplace at its
+-                            // map-designated point. Skip extras to avoid wrong textures.
+-                            var f = StardewValley.Objects.Furniture.GetFurnitureInstance("(F)1792", house.getFireplacePoint().ToVector2());
+-                            house.furniture.Add(f);
+-                            // Budget TV by the bed, matching the vanilla cabin starter set.
+-                            var tv = StardewValley.Objects.Furniture.GetFurnitureInstance("(F)1468", new Vector2(3f, 3f));
+-                            house.furniture.Add(tv);
+-                            Console.WriteLine($"[FarmInit] Furnished cabin interior {house.NameOrUniqueName}.");
+-                        }
+-                        catch (Exception ex) { Console.WriteLine($"[FarmInit] Furnishing failed for {house.NameOrUniqueName}: {ex.Message}"); }
+-                    }
+             }
+             }
+             foreach (var farmer in Game1.otherFarmers.Values)
+@@ -253,7 +237,10 @@ namespace HeadlessServer
+         // owning client 鈥?see the call-site comment for the full vanilla flow.
+         private static void UpdateHeadlessLocations(GameTime simulationTime)
+         {
+-            foreach (GameLocation location in Game1.locations)
++            // Include building interiors and mine floors, or their drops are never assigned.
++            var allLocations = new List<GameLocation>();
++            Utility.ForEachLocation(l => { allLocations.Add(l); return true; }, includeInteriors: true, includeGenerated: true);
++            foreach (GameLocation location in allLocations)
+             {
+                 if (location == null)
+                 {
+@@ -1279,15 +1266,20 @@ namespace HeadlessServer
+         /// </summary>
+         private static void DropStaleDeferredOvernightMessages()
+         {
+-            int dropped = 0;
+-            while (deferredOvernightMessages.TryDequeue(out _))
++            var mp = typeof(Game1).GetField("multiplayer", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.GetValue(null) as Multiplayer;
++            int applied = 0, dropped = 0;
++            while (deferredOvernightMessages.TryDequeue(out IncomingMessage? message))
+             {
++                // Farmer, location, world and team deltas are real player changes; old sync barriers are not.
++                if (mp != null && message.MessageType is 0 or 6 or 12 or 13)
++                {
++                    try { mp.processIncomingMessage(message); applied++; continue; }
++                    catch (Exception ex) { Console.WriteLine($"[Protocol] Late delta {message.MessageType} failed: {ex.Message}"); }
++                }
+                 dropped++;
+             }
+-            if (dropped > 0)
+-            {
+-                Console.WriteLine($"[Protocol] Dropped {dropped} deferred overnight sync message(s) left over from the finished day roll.");
+-            }
++            if (applied + dropped > 0)
++                Console.WriteLine($"[Protocol] After the day roll: applied {applied} late delta(s), dropped {dropped}.");
+         }
+ 
+         /// <summary>
+@@ -1766,6 +1758,10 @@ namespace HeadlessServer
+                     return false;
+ 
+                 slotFolderName = ServerConfig.Current.Paths.SaveSlotName;
++                string preferred = ServerConfig.Current.Paths.WorldSave?.Trim() ?? "";
++                if (string.IsNullOrWhiteSpace(slotFolderName) && preferred.Length > 0 &&
++                    File.Exists(Path.Combine(savesFolder, preferred, preferred)))
++                    slotFolderName = preferred; // written by the Android app
+                 if (string.IsNullOrWhiteSpace(slotFolderName))
+                 {
+                     // Auto-detect: the newest slot folder for the configured farm name,
+@@ -2071,6 +2067,7 @@ namespace HeadlessServer
+                 if (Game1.player != null && string.IsNullOrEmpty(Game1.player.slotName))
+                     Game1.SetSaveName(ServerConfig.Current.World.FarmName);
+                 Console.WriteLine(DescribeNewDayState("before-worldsave"));
++                SnapshotOnlineFarmhands();
+                 IEnumerator<int>? saver = SaveGame.Save();
+                 int steps = 0;
+                 while (saver != null && saver.MoveNext())
+diff --git a/src/ValleyServer/Program.cs b/src/ValleyServer/Program.cs
+index 270ecf1..8598258 100644
+--- a/src/ValleyServer/Program.cs
++++ b/src/ValleyServer/Program.cs
+@@ -710,6 +710,8 @@ namespace HeadlessServer
+             Console.WriteLine("Game1 static fields mocked successfully!");
+ 
+             // 4. Initialize Lidgren NetServer
++            PrepareWorldForClients();
++
+             ServerConfig.NetworkSection networkConfig = ServerConfig.Current.Network;
+             NetPeerConfiguration config = new NetPeerConfiguration("StardewValley");
+             config.EnableMessageType(NetIncomingMessageType.DiscoveryRequest);
+@@ -742,6 +744,7 @@ namespace HeadlessServer
+             ConsoleCommandReader.Start();
+ 
+             using CancellationTokenSource shutdown = shutdownRequest;
++            RegisterTerminationSignals();
+             Console.CancelKeyPress += (_, e) =>
+             {
+                 // Ctrl+C takes the same graceful path as the stop command, so an
+@@ -907,7 +910,13 @@ namespace HeadlessServer
+                                     }
+                                     else
+                                     {
++                                        if (Game1.otherFarmers.Roots.TryGetValue(idToRemove, out var leaving) && leaving.Value != null)
++                                        {
++                                            try { leaving.Value.handleDisconnect(); SnapshotFarmhand(leaving); }
++                                            catch (Exception ex) { Console.WriteLine($"[HeadlessSave] Disconnect snapshot failed: {ex}"); }
++                                        }
+                                         Game1.otherFarmers.Roots.Remove(idToRemove);
++                                        TrySaveWorldToDisk();
+                                         Console.WriteLine($"Removed online farmhand {idToRemove}; kept in selection catalog.");
+                                     }
+ 
+@@ -1005,7 +1014,8 @@ namespace HeadlessServer
+                                          // (host and clients alike) would return null without this entry,
+                                          // so drops could never be assigned or picked up. The entry is
+                                          // synced to all clients through the netWorldState delta.
+-                                         Game1.netWorldState.Value.farmhandData[newClientId] = clientFarmer;
++                                         clientFarmer.teamRoot = Game1.player.teamRoot; // done by Multiplayer.addPlayer in vanilla
++                                         SnapshotFarmhand(clientFarmerRoot);
+                                          Console.WriteLine($"Registered farmhand {newClientId} in world state farmhandData (Message 2).");
+ 
+                                          // Ensure the farmhand is bound to a cabin before any spawn/pass-out handling.
+@@ -1016,6 +1026,10 @@ namespace HeadlessServer
+                                          // home throws KeyNotFoundException inside Farmer.hasPet -> checkForEvents
+                                          // and kills festival entry. Repoint it now that the farmer is registered.
+                                          RepairFarmerHomeLocations();
++                                         PlaceAtClientSpawnPoint(clientFarmer);
++                                         clientFarmerRoot.MarkClean();
++                                         clientFarmer.position.Field.ResetNewestReceivedChangeVersion();
++                                         SnapshotFarmhand(clientFarmerRoot);
+ 
+ 
+                                          // A transport-level Connected status isn't an active player yet. Only
+@@ -1164,7 +1178,10 @@ namespace HeadlessServer
+                                             }
+                                             else if (incomingMsg.MessageType != 19)
+                                             {
++                                                string? chatCommand = incomingMsg.MessageType == 10 ? ReadChatCommand(incomingMsg) : null;
+                                                 mp?.processIncomingMessage(incomingMsg);
++                                                if (chatCommand != null)
++                                                    RunChatCommand(chatCommand);
+                                                 if (incomingMsg.MessageType is 14 or 31)
+                                                     Console.WriteLine(DescribeNewDayState("after-recv"));
+                                             }
+@@ -1319,6 +1336,10 @@ namespace HeadlessServer
+                                  PumpPendingFarmhandRegistrations();
+                                  FlushPendingCustomizationSaves();
+                                  DropStaleDeferredOvernightMessages();
++                                 SaveAllActiveFarmhands();
++                                 RepairNpcSprites();
++                                 if (!Game1.newDay)
++                                     TrySaveWorldToDisk(); // with fresh farmhand copies and wallets
+                              }
+                              mp.UpdateEarly();
+                              // Vanilla's dedicated-host sleep path (DedicatedServer.HostSleepInBed)
+diff --git a/src/ValleyServer/ServerConfig.cs b/src/ValleyServer/ServerConfig.cs
+index 8428eeb..66f7752 100644
+--- a/src/ValleyServer/ServerConfig.cs
++++ b/src/ValleyServer/ServerConfig.cs
+@@ -86,6 +86,12 @@ namespace HeadlessServer
+ 
+             /// <summary>Parsnip seeds handed to a newly created farmhand.</summary>
+             public int StarterParsnipSeeds { get; set; } = 15;
++
++            /// <summary>true = one wallet per player, false = shared, null = keep the save's mode.</summary>
++            public bool? SeparateWallets { get; set; }
++
++            /// <summary>Lets players type !save, !stop, !furniture, !npcs and !sync in game chat.</summary>
++            public bool ChatCommands { get; set; } = true;
+         }
+ 
+         /// <summary>Simulation pacing.</summary>
+@@ -142,6 +148,9 @@ namespace HeadlessServer
+             /// a fresh world.
+             /// </summary>
+             public string SaveSlotName { get; set; } = "";
++
++            /// <summary>Used when SaveSlotName is empty and this slot exists.</summary>
++            public string WorldSave { get; set; } = "";
+         }
+     }
+ }
