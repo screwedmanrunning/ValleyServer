@@ -5,28 +5,45 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout v3.0.3 source code
+        uses: actions/checkout@v4
+        with:
+          repository: Lixeer/ValleyServer
+          ref: v3.0.3
+          path: source
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
+
       - name: Apply patch
-        run: git apply --verbose valleyserver-fixes.patch
+        run: |
+          cd source
+          git apply --verbose ../valleyserver-fixes.patch
+
       - name: Game content
         run: |
+          cd source
           mkdir -p src/ValleyServer/Content
           curl -fL -o content.zip https://github.com/Lixeer/ValleyContent/releases/download/G1.6.15/Content.zip
           unzip -q content.zip -d src/ValleyServer/Content
+          rm content.zip
+
       - name: ARM64 lz4 library (the one in deps is x86-64)
         run: |
+          cd source
           git clone --depth 1 https://github.com/deekoz2/StarDewOpener /tmp/opener
           cp /tmp/opener/app/assets/bin/liblwjgl_lz4.so src/ValleyServer/deps/
           file src/ValleyServer/deps/liblwjgl_lz4.so | grep aarch64
+
       - name: Publish
-        run: >
-          dotnet publish src/ValleyServer/ValleyServer.csproj -c Release -r linux-arm64
-          --self-contained true -o out/ValleyServer-linux-arm64
+        run: |
+          cd source
+          dotnet publish src/ValleyServer/ValleyServer.csproj -c Release -r linux-arm64 --self-contained true -o out/ValleyServer-linux-arm64
+
       - name: Mark the game DLL as ARM64 (it ships as x64 and would not load)
         run: |
+          cd source
           python3 - <<'PY'
           import struct
           path = 'out/ValleyServer-linux-arm64/Stardew Valley.dll'
@@ -36,7 +53,8 @@ jobs:
           struct.pack_into('<H', data, offset, 0xAA64)
           open(path, 'wb').write(data)
           PY
+
       - uses: actions/upload-artifact@v4
         with:
           name: ValleyServer-linux-arm64
-          path: out
+          path: source/out
