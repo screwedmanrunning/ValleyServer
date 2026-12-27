@@ -16,11 +16,16 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
+      - name: Download patch from your repo
+        run: |
+          curl -fL -o /tmp/valleyserver-fixes.patch \
+            https://raw.githubusercontent.com/screwedsmanrunning/ValleyServer/main/valleyserver-fixes.patch
+          ls -la /tmp/valleyserver-fixes.patch
+
       - name: Apply patch
         run: |
           cd source
-          # O patch está na raiz do seu repositório, um nível acima da pasta 'source'
-          git apply --verbose ../valleyserver-fixes.patch
+          git apply --verbose /tmp/valleyserver-fixes.patch
 
       - name: Game content
         run: |
