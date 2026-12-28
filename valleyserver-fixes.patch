@@ -191,6 +191,18 @@ index 8943f29..b09725b 100644
              {
                  return true;
              }
+diff --git a/src/ValleyServer/HeadlessGameServer.cs b/src/ValleyServer/HeadlessGameServer.cs
+index d04e6a4..1f9525b 100644
+--- a/src/ValleyServer/HeadlessGameServer.cs
++++ b/src/ValleyServer/HeadlessGameServer.cs
+@@ -72,7 +72,6 @@ namespace HeadlessServer
+             {
+                 if (message.MessageType is 14 or 30 or 31)
+                 {
+-                    Console.WriteLine($"[Protocol][send] thread={Environment.CurrentManagedThreadId} peer={peerId} {ProtocolMessages.DescribeOutgoingMessage(message)}");
+                 }
+                 var msg = _netServer.CreateMessage();
+                 MockLidgrenMessageUtils.WriteMessage(message, msg);
 diff --git a/src/ValleyServer/HeadlessSaveFolder.cs b/src/ValleyServer/HeadlessSaveFolder.cs
 index 8702066..33b4e92 100644
 --- a/src/ValleyServer/HeadlessSaveFolder.cs
@@ -392,24 +404,237 @@ index 8702066..33b4e92 100644
          }
      }
  }
-diff --git a/src/ValleyServer/MockLidgrenMessageUtils.cs b/src/ValleyServer/MockLidgrenMessageUtils.cs
-index 0e7ab07..05f396e 100644
---- a/src/ValleyServer/MockLidgrenMessageUtils.cs
-+++ b/src/ValleyServer/MockLidgrenMessageUtils.cs
-@@ -23,6 +23,7 @@ namespace HeadlessServer
-         {
-             if (writeMessageMethod == null)
-                 throw new MissingMethodException(typeof(LidgrenMessageUtils).FullName, "WriteMessage");
-+            Program.TraceOutgoing(srcMsg);
-             writeMessageMethod.Invoke(null, new object[] { srcMsg, destMsg });
-         }
- 
+diff --git a/src/ValleyServer/Program.Buildings.cs b/src/ValleyServer/Program.Buildings.cs
+new file mode 100644
+index 0000000..41de983
+--- /dev/null
++++ b/src/ValleyServer/Program.Buildings.cs
+@@ -0,0 +1,219 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using Microsoft.Xna.Framework;
++using StardewValley;
++using StardewValley.Buildings;
++using StardewValley.Locations;
++using StardewValley.Objects;
++
++namespace HeadlessServer
++{
++    /// <summary>Chat commands !d, !p and !m: demolish, paint and move the building next to a player.</summary>
++    partial class Program
++    {
++        private const int BuildingReach = 4;
++        private const string NothingNear = "não achei construção a até 4 tiles. Chegue mais perto.";
++
++        private static readonly Dictionary<long, (Guid Building, DateTime Until)> pendingDemolish = new();
++        private static readonly Dictionary<long, (GameLocation Location, Guid Building, DateTime Until)> pendingMove = new();
++        private static readonly Dictionary<Guid, int> lastPaint = new();
++
++        /// <summary>Hue shift, saturation shift, lightness shift for !p 1 to !p 9.</summary>
++        private static readonly (int Hue, int Saturation, int Lightness)[] PaintPresets =
++        {
++            (40, 10, 0), (80, 10, 0), (120, 10, 0), (160, 10, 0), (200, 10, 0),
++            (240, 10, 0), (280, 10, 0), (320, 10, 0), (0, 0, -15)
++        };
++
++        /// <summary>Same as the host typing "/mbp on".</summary>
++        private static void AllowBuildingMoves()
++        {
++            Game1.player.team.farmhandsCanMoveBuildings.Value = FarmerTeam.RemoteBuildingPermissions.On;
++        }
++
++        private static string RunBuildingCommand(Farmer farmer, string verb, string? argument)
++        {
++            GameLocation location = farmer.currentLocation;
++            if (location == null || !location.IsBuildableLocation())
++                return "use esse comando na fazenda, perto da construção.";
++            if (Game1.newDay || Game1.player.team.buildLock.IsLocked())
++                return "o servidor está ocupado (virada do dia ou menu da Robin). Tente de novo.";
++
++            return verb switch
++            {
++                "!d" => DemolishNearest(farmer, location),
++                "!p" => PaintNearest(farmer, location, argument),
++                _ => MoveSelected(farmer, location, argument)
++            };
++        }
++
++        private static Building? NearestBuilding(GameLocation location, Point tile)
++        {
++            return location.buildings
++                .Select(building => (Building: building, Distance: TilesFrom(building, tile)))
++                .Where(found => found.Distance <= BuildingReach)
++                .OrderBy(found => found.Distance)
++                .Select(found => found.Building)
++                .FirstOrDefault();
++        }
++
++        private static int TilesFrom(Building building, Point tile)
++        {
++            int left = building.tileX.Value, right = left + building.tilesWide.Value - 1;
++            int top = building.tileY.Value, bottom = top + building.tilesHigh.Value - 1;
++            int dx = Math.Max(0, Math.Max(left - tile.X, tile.X - right));
++            int dy = Math.Max(0, Math.Max(top - tile.Y, tile.Y - bottom));
++            return Math.Max(dx, dy);
++        }
++
++        private static string? DemolishRefusal(Building building)
++        {
++            if (building.buildingType.Value is "Farmhouse" or "Greenhouse" or "Pet Bowl" or "Shipping Bin" ||
++                building.HasIndoorsName("FarmHouse") || building.HasIndoorsName("Greenhouse"))
++                return "essa construção não pode ser demolida.";
++            if (building.daysOfConstructionLeft.Value > 0 || building.daysUntilUpgrade.Value > 0)
++                return "está em obra.";
++
++            GameLocation? indoors = building.GetIndoors();
++            if (indoors is AnimalHouse house && house.animalsThatLiveHere.Count > 0)
++                return "há animais morando lá.";
++            if (indoors != null && indoors.farmers.Any())
++                return "há um jogador lá dentro.";
++            if (indoors is Cabin cabin && cabin.owner != null && !cabin.owner.isUnclaimedFarmhand)
++                return "é a casa de um jogador.";
++            return null;
++        }
++
++        private static string DemolishNearest(Farmer farmer, GameLocation location)
++        {
++            Building? building = NearestBuilding(location, farmer.TilePoint);
++            if (building == null)
++                return NothingNear;
++
++            string name = building.buildingType.Value;
++            string? refusal = DemolishRefusal(building);
++            if (refusal != null)
++                return $"{name}: {refusal}";
++
++            long id = farmer.UniqueMultiplayerID;
++            if (!pendingDemolish.TryGetValue(id, out var pending) || pending.Building != building.id.Value ||
++                DateTime.UtcNow > pending.Until)
++            {
++                pendingDemolish[id] = (building.id.Value, DateTime.UtcNow.AddSeconds(20));
++                return $"demolir {name}? Digite !d de novo em até 20 s.";
++            }
++            pendingDemolish.Remove(id);
++
++            // Same steps as the carpenter menu: release chest contents, then the cabin's, then remove.
++            building.BeforeDemolish();
++            if (building.GetIndoors() is Cabin cabin)
++            {
++                List<Item> items = cabin.demolish();
++                if (items.Count > 0)
++                {
++                    var chest = new Chest(true);
++                    chest.fixLidFrame();
++                    chest.Items.OverwriteWith(items);
++                    location.objects[new Vector2(building.tileX.Value + building.tilesWide.Value / 2,
++                        building.tileY.Value + building.tilesHigh.Value / 2)] = chest;
++                }
++            }
++            if (!location.destroyStructure(building))
++                return $"{name}: o jogo não permitiu demolir.";
++
++            TrySaveWorldToDisk();
++            return $"Pronto: {name} demolida.";
++        }
++
++        private static string PaintNearest(Farmer farmer, GameLocation location, string? argument)
++        {
++            Building? building = NearestBuilding(location, farmer.TilePoint);
++            if (building == null)
++                return NothingNear;
++
++            string name = building.buildingType.Value;
++            if (!building.CanBePainted())
++                return $"{name}: essa construção não aceita pintura.";
++
++            int choice;
++            if (argument == null)
++            {
++                lastPaint.TryGetValue(building.id.Value, out int previous);
++                choice = previous % PaintPresets.Length + 1;
++            }
++            else if (!int.TryParse(argument, out choice) || choice < 0 || choice > PaintPresets.Length)
++            {
++                return "use !p, ou !p 1 a !p 9 (!p 0 volta à cor original).";
++            }
++            lastPaint[building.id.Value] = choice;
++
++            bool original = choice == 0;
++            var preset = original ? (Hue: 0, Saturation: 0, Lightness: 0) : PaintPresets[choice - 1];
++            var paint = building.netBuildingPaintColor.Value;
++
++            paint.Color1Default.Value = original;
++            paint.Color1Hue.Value = preset.Hue;
++            paint.Color1Saturation.Value = preset.Saturation;
++            paint.Color1Lightness.Value = preset.Lightness;
++            paint.Color2Default.Value = original;
++            paint.Color2Hue.Value = preset.Hue;
++            paint.Color2Saturation.Value = preset.Saturation;
++            paint.Color2Lightness.Value = preset.Lightness;
++            paint.Color3Default.Value = original;
++            paint.Color3Hue.Value = preset.Hue;
++            paint.Color3Saturation.Value = preset.Saturation;
++            paint.Color3Lightness.Value = preset.Lightness;
++
++            TrySaveWorldToDisk();
++            return $"Pronto: {name} com a cor {choice}.";
++        }
++
++        /// <summary>First !m picks the nearest building, the second puts it in front of the player.</summary>
++        private static string MoveSelected(Farmer farmer, GameLocation location, string? argument)
++        {
++            long id = farmer.UniqueMultiplayerID;
++            if (argument == "0")
++            {
++                pendingMove.Remove(id);
++                return "mudança cancelada.";
++            }
++
++            if (!pendingMove.TryGetValue(id, out var pending) || pending.Location != location ||
++                DateTime.UtcNow > pending.Until)
++            {
++                Building? near = NearestBuilding(location, farmer.TilePoint);
++                if (near == null)
++                    return NothingNear;
++                pendingMove[id] = (location, near.id.Value, DateTime.UtcNow.AddMinutes(3));
++                return $"{near.buildingType.Value} selecionada. Vá ao novo lugar, olhe para onde ela vai e digite !m (!m 0 cancela).";
++            }
++
++            Building? building = location.buildings.FirstOrDefault(b => b.id.Value == pending.Building);
++            if (building == null)
++            {
++                pendingMove.Remove(id);
++                return "a construção selecionada não existe mais.";
++            }
++
++            Point tile = farmer.TilePoint;
++            int width = building.tilesWide.Value, height = building.tilesHigh.Value;
++            Vector2 target = farmer.FacingDirection switch
++            {
++                0 => new Vector2(tile.X - width / 2, tile.Y - height),
++                1 => new Vector2(tile.X + 2, tile.Y - height / 2),
++                2 => new Vector2(tile.X - width / 2, tile.Y + 2),
++                _ => new Vector2(tile.X - width - 1, tile.Y - height / 2)
++            };
++
++            string name = building.buildingType.Value;
++            if (!location.buildStructure(building, target, farmer, false)) // the game's own space check
++                return $"{name}: não cabe aí. Limpe o terreno na sua frente ou escolha outro lugar (!m 0 cancela).";
++
++            Game1.player.team.SendBuildingMovedEvent(location, building);
++            pendingMove.Remove(id);
++            TrySaveWorldToDisk();
++            return $"Pronto: {name} movida.";
++        }
++    }
++}
 diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
 new file mode 100644
-index 0000000..432cb68
+index 0000000..05540bf
 --- /dev/null
 +++ b/src/ValleyServer/Program.Fixes.cs
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,546 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -460,7 +685,6 @@ index 0000000..432cb68
 +                FarmerTeam team = Game1.player.team;
 +                team.buildLock.Update(Game1.getOnlineFarmers()); // first, so a failing handler cannot starve it
 +                team.Update();
-+                LogBuildLock(team);
 +            }
 +            catch (Exception ex)
 +            {
@@ -475,7 +699,9 @@ index 0000000..432cb68
 +        /// <summary>Runs once, after the world exists and before clients can connect.</summary>
 +        private static void PrepareWorldForClients()
 +        {
++            Game1.currentGameTime ??= new GameTime(); // the main loop keeps it up to date afterwards
 +            ResetAllDoors();
++            AllowBuildingMoves();
 +            BindFarmhandsToHostTeam();
 +            EnsureFarmhandsHaveCabins();
 +            ApplyWalletMode();
@@ -712,25 +938,8 @@ index 0000000..432cb68
 +            location.hostSetup(); // fills interiorDoors while nobody is inside
 +            // Cabin interiors travel inside the Farm, so they need the same setup before it is sent.
 +            foreach (Building building in location.buildings)
-+            {
-+                GameLocation? interior = building.GetIndoors();
-+                if (interior == null)
-+                    continue;
-+                interior.hostSetup();
-+                LogDoors(interior);
-+            }
++                building.GetIndoors()?.hostSetup();
 +            RepairNpcSprites(location);
-+
-+            LogDoors(location);
-+            LogBuildings(location);
-+
-+            foreach (NPC npc in location.characters)
-+            {
-+                if (npc != null && npc.IsVillager)
-+                    Console.WriteLine($"[NPC] {location.NameOrUniqueName}: {npc.Name} tile={npc.TilePoint} " +
-+                        $"texture={npc.Sprite?.textureName.Value} size={npc.Sprite?.SpriteWidth}x{npc.Sprite?.SpriteHeight} " +
-+                        $"invisible={npc.IsInvisible}");
-+            }
 +        }
 +
 +        /// <summary>Sets every interior door to closed before the first client sees any map.</summary>
@@ -749,18 +958,6 @@ index 0000000..432cb68
 +                }
 +                return true;
 +            }, includeInteriors: true, includeGenerated: true);
-+        }
-+
-+        private static void LogDoors(GameLocation location)
-+        {
-+            int doors = 0, open = 0;
-+            foreach (var door in location.interiorDoors.Pairs)
-+            {
-+                doors++;
-+                if (door.Value) open++;
-+            }
-+            if (doors > 0)
-+                Console.WriteLine($"[Door] {location.NameOrUniqueName}: {doors} interior door(s), {open} open.");
 +        }
 +
 +        /// <summary>Same messages and order as vanilla GameServer before the server introduction.</summary>
@@ -923,14 +1120,36 @@ index 0000000..432cb68
 +            }
 +        }
 +
-+        private static void RunChatCommand(string command)
++        private static void RunChatCommand(string command, long senderId)
 +        {
 +            if (!ServerConfig.Current.World.ChatCommands)
 +                return;
 +
++            string[] parts = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
++            string verb = parts[0];
++
 +            string reply;
-+            switch (command)
++            switch (verb)
 +            {
++                case "!d":
++                case "!p":
++                case "!m":
++                    if (!Game1.otherFarmers.ContainsKey(senderId))
++                        return;
++                    Farmer sender = Game1.otherFarmers[senderId];
++                    try
++                    {
++                        reply = $"{sender.Name}: {RunBuildingCommand(sender, verb, parts.Length > 1 ? parts[1] : null)}";
++                    }
++                    catch (Exception ex)
++                    {
++                        Console.WriteLine($"[Chat] '{command}' failed: {ex}");
++                        reply = "O comando falhou; veja o log do servidor.";
++                    }
++                    break;
++                case "!h":
++                    reply = "!d demolir, !p (0-9) pintar, !m mover, !save, !stop, !sync, !furniture, !npcs";
++                    break;
 +                case "!save":
 +                    ForceWorldSave();
 +                    reply = "Salvamento executado (veja o log).";
@@ -943,9 +1162,6 @@ index 0000000..432cb68
 +                    break;
 +                case "!npcs":
 +                    reply = $"NPCs corrigidos: {RepairNpcSprites()}.";
-+                    break;
-+                case "!trace":
-+                    reply = ToggleTrace() ? "Rastreio ligado por 2 minutos." : "Rastreio desligado.";
 +                    break;
 +                case "!sync":
 +                    Game1.player.teamRoot.MarkReassigned(); // next UpdateLate sends absolute values
@@ -960,13 +1176,13 @@ index 0000000..432cb68
 +            foreach (long id in clientConnections.Keys)
 +                Game1.server.sendMessage(id, message);
 +
-+            if (command == "!stop")
++            if (verb == "!stop")
 +                RequestGracefulShutdown("chat command !stop");
 +        }
 +    }
 +}
 diff --git a/src/ValleyServer/Program.Helpers.cs b/src/ValleyServer/Program.Helpers.cs
-index 1f456ec..9080953 100644
+index 1f456ec..8c44090 100644
 --- a/src/ValleyServer/Program.Helpers.cs
 +++ b/src/ValleyServer/Program.Helpers.cs
 @@ -81,6 +81,7 @@ namespace HeadlessServer
@@ -1001,7 +1217,126 @@ index 1f456ec..9080953 100644
              }
              }
              foreach (var farmer in Game1.otherFarmers.Values)
-@@ -253,7 +237,10 @@ namespace HeadlessServer
+@@ -134,118 +118,6 @@ namespace HeadlessServer
+             }
+         }
+ 
+-        // Spawns a temporary farmhand plus a wood drop within magnetic range, runs the same
+-        // location update the tick loop uses, and verifies the debris target assignment.
+-        // Server-side state is fully restored afterwards, so real clients see a pristine world.
+-        private static void RunDebrisSelfTest(Farm farm)
+-        {
+-            long testFarmerId = SelfTestFarmerId;
+-            Console.WriteLine("[SelfTest] Running debris target assignment self-test...");
+-            List<Debris>? realDebris = null;
+-            try
+-            {
+-                var testFarmer = new Farmer(new FarmerSprite(null), Vector2.Zero, 1, "SelfTest", Farmer.initialTools(), isMale: true)
+-                {
+-                    UniqueMultiplayerID = testFarmerId
+-                };
+-                testFarmer.currentLocation = farm;
+-                testFarmer.Position = new Vector2(64f * 64f, 15f * 64f); // farmhouse porch area
+-                var testRoot = new NetFarmerRoot(testFarmer);
+-                Game1.otherFarmers.Roots[testFarmerId] = testRoot;
+-                // NetFarmerRef resolves its target through Game1.getAllFarmers(), which in
+-                // 1.6.15 enumerates the world-state farmhandData directory, not otherFarmers.
+-                Game1.netWorldState.Value.farmhandData[testFarmerId] = testFarmer;
+-
+-                // The self-test must never destroy real dropped items: the farm may hold debris
+-                // restored from the world save. Snapshot the list and put it back afterwards
+-                // instead of clearing it.
+-                realDebris = new List<Debris>(farm.debris);
+-
+-                Vector2 debrisOrigin = testFarmer.Position + new Vector2(64f, 0f); // within the 128px magnetic radius
+-                farm.debris.Add(new Debris("(O)388", 4, debrisOrigin, testFarmer.Position));
+-
+-                var time = new GameTime(TimeSpan.Zero, TimeSpan.FromMilliseconds(16));
+-                for (int i = 0; i < 80; i++)
+-                {
+-                    time = new GameTime(time.TotalGameTime + TimeSpan.FromMilliseconds(16), TimeSpan.FromMilliseconds(16));
+-                    Game1.currentGameTime = time;
+-                    foreach (GameLocation location in Game1.locations)
+-                    {
+-                        if (location.farmers.Any())
+-                        {
+-                            location.UpdateWhenCurrentLocation(time);
+-                        }
+-                        location.updateEvenIfFarmerIsntHere(time);
+-                    }
+-                }
+-
+-                Debris? tracked = farm.debris.FirstOrDefault();
+-                Farmer? assigned = tracked?.player.Value;
+-                if (assigned != null && assigned.UniqueMultiplayerID == testFarmerId)
+-                {
+-                    Console.WriteLine($"[SelfTest] Debris target assignment PASS: debris assigned to farmer {assigned.UniqueMultiplayerID} at {assigned.Position}.");
+-                }
+-                else
+-                {
+-                    Console.WriteLine($"[SelfTest] Debris target assignment FAIL: debrisCount={farm.debris.Count} assigned={(assigned == null ? "null" : assigned.UniqueMultiplayerID.ToString())}");
+-                    if (tracked != null)
+-                    {
+-                        Vector2 approx = Vector2.Zero;
+-                        foreach (Chunk chunk in tracked.Chunks)
+-                        {
+-                            approx += chunk.position.Value;
+-                        }
+-                        if (tracked.Chunks.Count > 0)
+-                        {
+-                            approx /= tracked.Chunks.Count;
+-                        }
+-                        Console.WriteLine($"[SelfTest]   debris: type={tracked.debrisType.Value} itemId={tracked.itemId.Value} item={(tracked.item == null ? "null" : tracked.item.QualifiedItemId)} chunks={tracked.Chunks.Count} attract={tracked.chunksMoveTowardPlayer} bounceTimer={tracked.timeSinceDoneBouncing} droppedBy={tracked.DroppedByPlayerID.Value} approxPos={approx}");
+-                        foreach (Farmer farmer in farm.farmers)
+-                        {
+-                            Point pixel = farmer.StandingPixel;
+-                            int radius = farmer.GetAppliedMagneticRadius();
+-                            bool inRange = Math.Abs(approx.X + 32f - pixel.X) <= radius && Math.Abs(approx.Y + 32f - pixel.Y) <= radius;
+-                            Console.WriteLine($"[SelfTest]   farmer {farmer.UniqueMultiplayerID}: pos={farmer.Position} standing={pixel} magnetRadius={radius} inRange={inRange} acceptsItem={farmer.couldInventoryAcceptThisItem(tracked.itemId.Value, 1, tracked.itemQuality)}");
+-                        }
+-                    }
+-                }
+-
+-                // Restore pristine state before real clients connect. The test debris and the test
+-                // farmer never survive, and the farm's real debris is put back untouched.
+-                farm.debris.Clear();
+-                foreach (Debris debris in realDebris)
+-                {
+-                    farm.debris.Add(debris);
+-                }
+-                Game1.otherFarmers.Roots.Remove(testFarmerId);
+-                // farmhandData is the persistent farmhand directory the vanilla save writes, so the
+-                // test farmer has to leave it too or it reappears in every later session.
+-                Game1.netWorldState.Value.farmhandData.Remove(testFarmerId);
+-                // The removal above queues an outgoing net change; leaving it there makes vanilla's
+-                // next forced world state write (the first thing a day roll does) die with
+-                // "Collection was modified" -- see DropQueuedNetDictionaryChanges.
+-                int droppedChanges = DropQueuedNetDictionaryChanges(Game1.netWorldState.Value.farmhandData);
+-                testFarmer.currentLocation = null;
+-                Console.WriteLine($"[SelfTest] Cleaned up test farmer and debris ({realDebris.Count} real debris item(s) restored, phantom farmhand {testFarmerId} removed, {droppedChanges} queued net change(s) dropped).");
+-            }
+-            catch (Exception ex)
+-            {
+-                Console.WriteLine($"[SelfTest] Debris self-test crashed: {ex}");
+-                // Same restore as the success path: never let the self-test delete real debris.
+-                farm.debris.Clear();
+-                if (realDebris != null)
+-                {
+-                    foreach (Debris debris in realDebris)
+-                    {
+-                        farm.debris.Add(debris);
+-                    }
+-                }
+-                Game1.otherFarmers.Roots.Remove(testFarmerId);
+-                Game1.netWorldState.Value.farmhandData.Remove(testFarmerId);
+-                int droppedChanges = DropQueuedNetDictionaryChanges(Game1.netWorldState.Value.farmhandData);
+-                Console.WriteLine($"[SelfTest] Restored {realDebris?.Count ?? 0} real debris item(s) after the crash and removed phantom farmhand {testFarmerId} ({droppedChanges} queued net change(s) dropped).");
+-            }
+-        }
+ 
+         // Mirrors vanilla Game1.UpdateLocations/_UpdateLocation for the host: every location
+         // updates each tick, and inhabited locations additionally run UpdateWhenCurrentLocation.
+@@ -253,7 +125,10 @@ namespace HeadlessServer
          // owning client 鈥?see the call-site comment for the full vanilla flow.
          private static void UpdateHeadlessLocations(GameTime simulationTime)
          {
@@ -1013,7 +1348,145 @@ index 1f456ec..9080953 100644
              {
                  if (location == null)
                  {
-@@ -1279,15 +1266,20 @@ namespace HeadlessServer
+@@ -278,73 +153,8 @@ namespace HeadlessServer
+                     }
+                 }
+             }
+-            LogDebrisDiagnostics();
+         }
+ 
+-        private static void LogDebrisDiagnostics()
+-        {
+-            long now = Environment.TickCount64;
+-            if (now - lastDebrisDiagnosticsMs < 5000)
+-            {
+-                return;
+-            }
+-            lastDebrisDiagnosticsMs = now;
+-
+-            if (clientConnections.Count > 0)
+-            {
+-                var parts = receivedMessageTypeCounts.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}");
+-                Console.WriteLine($"[MsgStats] received types: {string.Join(" ", parts)}");
+-            }
+-
+-            int worldDebris = 0;
+-            foreach (GameLocation location in Game1.locations)
+-            {
+-                if (location == null)
+-                {
+-                    continue;
+-                }
+-                string key = location.NameOrUniqueName;
+-                int count = location.debris.Count;
+-                worldDebris += count;
+-                if (count == 0)
+-                {
+-                    lastDebrisCountByLocation[key] = 0;
+-                    continue;
+-                }
+-
+-                int assigned = 0;
+-                var owners = new List<long>();
+-                foreach (Debris debris in location.debris)
+-                {
+-                    Farmer? target = debris.player.Value;
+-                    if (target != null)
+-                    {
+-                        assigned++;
+-                        owners.Add(target.UniqueMultiplayerID);
+-                    }
+-                }
+-
+-                int last = lastDebrisCountByLocation.TryGetValue(key, out int lastValue) ? lastValue : 0;
+-                if (count > last)
+-                {
+-                    // Newly spawned debris appeared on the server since the last sample.
+-                    Debris? fresh = location.debris[last];
+-                    string where = fresh != null && fresh.Chunks.Count > 0 ? fresh.Chunks[0].position.Value.ToString() : "?";
+-                    Console.WriteLine($"[DebrisSpawn] {key}: +{count - last} now {count}; sample itemId={(fresh == null ? "?" : fresh.itemId.Value)} type={(fresh == null ? "?" : fresh.debrisType.Value.ToString())} chunk0={where} assigned={assigned}");
+-                }
+-                else if (count < last)
+-                {
+-                    Console.WriteLine($"[DebrisSpawn] {key}: -{last - count} (collected/expired) now {count}");
+-                }
+-                lastDebrisCountByLocation[key] = count;
+-                Console.WriteLine($"[DebrisDiag] {key}: debris={count} assigned={assigned} targets=[{string.Join(",", owners)}] farmers={location.farmers.Count()}");
+-            }
+-
+-            if (clientConnections.Count > 0)
+-            {
+-                Console.WriteLine($"[DebrisDiag] world debris total={worldDebris}");
+-            }
+-        }
+ 
+         private static void AdvanceHeadlessClock(long elapsedMilliseconds)
+         {
+@@ -932,7 +742,6 @@ namespace HeadlessServer
+             IEnumerator<int>? iterator = enumerator;
+             Game1.newDay = true;
+             headlessNewDayActive = true;
+-            Console.WriteLine(DescribeNewDayState("worker-starting"));
+             headlessNewDayThread = new Thread(() =>
+             {
+                 try
+@@ -940,7 +749,6 @@ namespace HeadlessServer
+                     // Keep the dedicated-host identity intact throughout the overnight
+                     // coroutine. showEndOfNightStuff() must skip client UI on the server.
+                     EnsureHeadlessDedicatedHostFlag();
+-                    Console.WriteLine(DescribeNewDayState("worker-enter"));
+                     // The iterator blocks internally at each barrier() while it waits for
+                     // the farmhand replies the main loop feeds into newDaySync; MoveNext
+                     // therefore naturally paces the overnight sequence.
+@@ -950,7 +758,6 @@ namespace HeadlessServer
+ 
+                     // On dedicated/headless server, SaveGameMenu UI is bypassed, so ensure
+                     // save synchronization flags and finish signals are sent to client farmhands.
+-                    Console.WriteLine(DescribeNewDayState("coroutine-returned"));
+                     // Vanilla persists the whole world during the SaveGameMenu that this host
+                     // bypasses; pump the native SaveGame.Save() enumerator here instead so
+                     // every day roll writes a full world save to disk (the same
+@@ -969,7 +776,6 @@ namespace HeadlessServer
+                         {
+                             if (!Game1.newDaySync.hasSaved())
+                             {
+-                                Console.WriteLine(DescribeNewDayState("before-flagSaved"));
+                                 // The headless server skips SaveGameMenu.update(), so it never
+                                 // marks itself ready for the save/wakeup ReadyChecks the client
+                                 // runs after the save menu. Mirror the master menu branch here:
+@@ -977,11 +783,9 @@ namespace HeadlessServer
+                                 try { Game1.newDaySync.readyForSave(); } catch (Exception rEx) { Console.WriteLine($"[HeadlessNewDay] readyForSave failed: {rEx.Message}"); }
+                                 Game1.newDaySync.flagSaved();
+                                 Console.WriteLine("[HeadlessNewDay] Flagged newDaySync.flagSaved() for clients.");
+-                                Console.WriteLine(DescribeNewDayState("after-flagSaved"));
+                             }
+                             if (!Game1.newDaySync.hasFinished())
+                             {
+-                                Console.WriteLine(DescribeNewDayState("before-finish"));
+                                 // Mark the host ready for the "wakeup" ReadyCheck, then send the
+                                 // finished variable. Without this the client's
+                                 // PollForEndOfNewDaySync() never sees wakeup ready and stays
+@@ -989,11 +793,8 @@ namespace HeadlessServer
+                                 try { Game1.newDaySync.readyForFinish(); } catch (Exception rEx) { Console.WriteLine($"[HeadlessNewDay] readyForFinish failed: {rEx.Message}"); }
+                                 Game1.newDaySync.finish();
+                                 Console.WriteLine("[HeadlessNewDay] Flagged newDaySync.finish() for clients.");
+-                                Console.WriteLine(DescribeNewDayState("after-finish"));
+                             }
+-                            Console.WriteLine(DescribeNewDayState("before-destroy"));
+                             Game1.newDaySync.destroy();
+-                            Console.WriteLine(DescribeNewDayState("after-destroy"));
+                         }
+                     }
+                     catch (Exception syncEx)
+@@ -1032,7 +833,6 @@ namespace HeadlessServer
+                     }
+                     catch (Exception ex) { Console.WriteLine($"[HeadlessNewDay] wake-up cleanup failed: {ex.Message}"); }
+                     Console.WriteLine($"[HeadlessNewDay] newDay cleared (time reset to {Game1.timeOfDay}).");
+-                    Console.WriteLine(DescribeNewDayState("worker-finally"));
+                 }
+             })
+             {
+@@ -1279,15 +1079,20 @@ namespace HeadlessServer
          /// </summary>
          private static void DropStaleDeferredOvernightMessages()
          {
@@ -1040,7 +1513,7 @@ index 1f456ec..9080953 100644
          }
  
          /// <summary>
-@@ -1766,6 +1758,17 @@ namespace HeadlessServer
+@@ -1766,6 +1571,17 @@ namespace HeadlessServer
                      return false;
  
                  slotFolderName = ServerConfig.Current.Paths.SaveSlotName;
@@ -1058,146 +1531,45 @@ index 1f456ec..9080953 100644
                  if (string.IsNullOrWhiteSpace(slotFolderName))
                  {
                      // Auto-detect: the newest slot folder for the configured farm name,
-@@ -2071,6 +2074,7 @@ namespace HeadlessServer
+@@ -2070,7 +1886,7 @@ namespace HeadlessServer
+                 // unique id itself; getLoadEnumerator strips everything after "_").
                  if (Game1.player != null && string.IsNullOrEmpty(Game1.player.slotName))
                      Game1.SetSaveName(ServerConfig.Current.World.FarmName);
-                 Console.WriteLine(DescribeNewDayState("before-worldsave"));
+-                Console.WriteLine(DescribeNewDayState("before-worldsave"));
 +                SnapshotOnlineFarmhands();
                  IEnumerator<int>? saver = SaveGame.Save();
                  int steps = 0;
                  while (saver != null && saver.MoveNext())
-diff --git a/src/ValleyServer/Program.Trace.cs b/src/ValleyServer/Program.Trace.cs
-new file mode 100644
-index 0000000..bc73677
---- /dev/null
-+++ b/src/ValleyServer/Program.Trace.cs
-@@ -0,0 +1,121 @@
-+using System;
-+using System.Collections.Generic;
-+using System.Linq;
-+using Netcode;
-+using StardewValley;
-+using StardewValley.Buildings;
-+using StardewValley.Locations;
-+using StardewValley.Network;
-+
-+namespace HeadlessServer
-+{
-+    /// <summary>
-+    /// Diagnostics: packet trace (chat command !trace), build lock changes, server writes that are
-+    /// echoed back to a player, and the state of each building.
-+    /// </summary>
-+    partial class Program
-+    {
-+        private static long traceUntil;
-+        private static bool buildLockWasHeld;
-+        private static readonly Dictionary<long, string> lastEcho = new();
-+
-+        private static bool TraceActive => Environment.TickCount64 < traceUntil;
-+
-+        private static bool ToggleTrace()
-+        {
-+            traceUntil = TraceActive ? 0 : Environment.TickCount64 + 120_000;
-+            return TraceActive;
-+        }
-+
-+        private static string MessageName(byte type) => type switch
-+        {
-+            0 => "farmerDelta", 1 => "serverIntroduction", 2 => "playerIntroduction", 3 => "location",
-+            5 => "warp", 6 => "locationDelta", 7 => "sprites", 8 => "npcWarp", 10 => "chat",
-+            12 => "worldDelta", 13 => "teamDelta", 14 => "newDaySync", 15 => "chatInfo",
-+            21 => "globalMessage", 31 => "ready", _ => "other"
-+        };
-+
-+        internal static void TraceOutgoing(OutgoingMessage message)
-+        {
-+            if (!TraceActive)
-+                return;
-+            int bytes = message.Data.OfType<byte[]>().Sum(b => b.Length);
-+            Console.WriteLine($"[Trace] {DateTime.Now:HH:mm:ss.fff} out {message.MessageType} {MessageName(message.MessageType)} " +
-+                              $"source={message.FarmerID} bytes={bytes}");
-+        }
-+
-+        private static void TraceIncoming(IncomingMessage message)
-+        {
-+            if (!TraceActive)
-+                return;
-+
-+            string detail = "";
-+            if (message.MessageType is 5 or 6)
-+            {
-+                long start = message.Reader.BaseStream.Position;
-+                try
-+                {
-+                    if (message.MessageType == 5)
-+                    {
-+                        short x = message.Reader.ReadInt16(), y = message.Reader.ReadInt16();
-+                        detail = $" to={message.Reader.ReadString()} {x},{y} flags={message.Reader.ReadByte()}";
-+                    }
-+                    else
-+                    {
-+                        message.Reader.ReadBoolean();
-+                        detail = $" location={message.Reader.ReadString()}";
-+                    }
-+                }
-+                catch (Exception ex) { detail = $" (unreadable: {ex.Message})"; }
-+                finally { message.Reader.BaseStream.Position = start; }
-+            }
-+            Console.WriteLine($"[Trace] {DateTime.Now:HH:mm:ss.fff} in  {message.MessageType} {MessageName(message.MessageType)} " +
-+                              $"source={message.FarmerID} bytes={message.Data.Length}{detail}");
-+        }
-+
-+        private static void LogBuildLock(FarmerTeam team)
-+        {
-+            bool held = team.buildLock.IsLocked();
-+            if (held == buildLockWasHeld)
-+                return;
-+            buildLockWasHeld = held;
-+            Console.WriteLine($"[Lock] {DateTime.Now:HH:mm:ss.fff} buildLock {(held ? "granted" : "released")}.");
-+        }
-+
-+        /// <summary>
-+        /// The game sends the host's changes to a farmhand back to that farmhand. Any field listed
-+        /// here was written by the server and may override what the player did.
-+        /// </summary>
-+        private static void LogServerWritesToFarmhands()
-+        {
-+            foreach (Farmer farmer in Game1.otherFarmers.Values)
-+            {
-+                long id = farmer.UniqueMultiplayerID;
-+                string fields = string.Join(",", farmer.NetFields.GetFields()
-+                    .OfType<AbstractNetSerializable>()
-+                    .Where(f => f.Dirty)
-+                    .Select(f => f.Name));
-+                if (fields.Length == 0)
-+                {
-+                    lastEcho.Remove(id);
-+                    continue;
-+                }
-+                if (lastEcho.TryGetValue(id, out string? previous) && previous == fields)
-+                    continue;
-+                lastEcho[id] = fields;
-+                Console.WriteLine($"[Echo] {DateTime.Now:HH:mm:ss.fff} server changed {farmer.Name}: {fields}");
-+            }
-+        }
-+
-+        private static void LogBuildings(GameLocation location)
-+        {
-+            foreach (Building building in location.buildings)
-+            {
-+                Console.WriteLine($"[Door] {location.NameOrUniqueName}: {building.buildingType.Value} " +
-+                    $"at {building.tileX.Value},{building.tileY.Value} humanDoor={building.humanDoor.Value} " +
-+                    $"daysLeft={building.daysOfConstructionLeft.Value} " +
-+                    $"upgrade={(building.GetIndoors() as FarmHouse)?.upgradeLevel} day={Game1.dayOfMonth}");
-+            }
-+        }
-+    }
-+}
 diff --git a/src/ValleyServer/Program.cs b/src/ValleyServer/Program.cs
-index 270ecf1..66df7ce 100644
+index 270ecf1..4c2fdc6 100644
 --- a/src/ValleyServer/Program.cs
 +++ b/src/ValleyServer/Program.cs
-@@ -710,6 +710,8 @@ namespace HeadlessServer
+@@ -97,15 +97,12 @@ namespace HeadlessServer
+                         try
+                         {
+                             Game1.newDaySync.sendVar<Netcode.NetRef<FarmEvent>, FarmEvent>("farmEvent", Game1.farmEvent);
+-                            Console.WriteLine(DescribeNewDayState("after-farmEvent-send"));
+                         }
+                         catch (Exception farmEx)
+                         {
+                             Console.WriteLine($"[HeadlessNewDay] force farmEvent send failed: {farmEx.Message}");
+                         }
+                     }
+-                    if (message.MessageType is 14 or 31)
+-                        Console.WriteLine(DescribeNewDayState("overnight-after-recv"));
+                 }
+                 catch (Exception ex)
+                 {
+@@ -117,8 +114,6 @@ namespace HeadlessServer
+                 }
+                 processed++;
+             }
+-            if (processed > 0)
+-                Console.WriteLine($"[Protocol][overnight-pump] processed={processed} thread={Environment.CurrentManagedThreadId}");
+         }
+ 
+         private static string DescribeNewDayState(string checkpoint)
+@@ -710,6 +705,8 @@ namespace HeadlessServer
              Console.WriteLine("Game1 static fields mocked successfully!");
  
              // 4. Initialize Lidgren NetServer
@@ -1206,7 +1578,14 @@ index 270ecf1..66df7ce 100644
              ServerConfig.NetworkSection networkConfig = ServerConfig.Current.Network;
              NetPeerConfiguration config = new NetPeerConfiguration("StardewValley");
              config.EnableMessageType(NetIncomingMessageType.DiscoveryRequest);
-@@ -742,6 +744,7 @@ namespace HeadlessServer
+@@ -735,13 +732,13 @@ namespace HeadlessServer
+             // Validate the server-side half of the vanilla pickup chain before accepting
+             // clients: target assignment must work for an inhabited location, or a real
+             // client could never receive Debris.player and pick anything up.
+-            RunDebrisSelfTest(Game1.getFarm());
+ 
+             // 5. Message loop. Ctrl+C/console shutdown stops accepting work cleanly.
+             RegisterBuiltInCommands();
              ConsoleCommandReader.Start();
  
              using CancellationTokenSource shutdown = shutdownRequest;
@@ -1214,7 +1593,7 @@ index 270ecf1..66df7ce 100644
              Console.CancelKeyPress += (_, e) =>
              {
                  // Ctrl+C takes the same graceful path as the stop command, so an
-@@ -784,6 +787,7 @@ namespace HeadlessServer
+@@ -784,6 +781,7 @@ namespace HeadlessServer
                                  Console.WriteLine($"Current clientConnections keys: {string.Join(", ", clientConnections.Keys)}");
                                  Console.WriteLine($"Current Game1.otherFarmers.Roots keys: {string.Join(", ", Game1.otherFarmers.Roots.Keys)}");
                                  
@@ -1222,7 +1601,7 @@ index 270ecf1..66df7ce 100644
                                  var availableList = new List<Farmer>();
                                  
                                  // Add all saved farmhands (from the selection catalog) that are customized
-@@ -814,7 +818,8 @@ namespace HeadlessServer
+@@ -814,7 +812,8 @@ namespace HeadlessServer
  
                                  // Add a "New Farmhand" slot while the selection list is below
                                  // the configured farmhand limit.
@@ -1232,7 +1611,7 @@ index 270ecf1..66df7ce 100644
                                  {
                                      long newId = 11111111L;
                                      while (savedFarmhandCatalog.ContainsKey(newId) || availableList.Any(f => f.UniqueMultiplayerID == newId))
-@@ -907,7 +912,13 @@ namespace HeadlessServer
+@@ -907,7 +906,13 @@ namespace HeadlessServer
                                      }
                                      else
                                      {
@@ -1246,15 +1625,16 @@ index 270ecf1..66df7ce 100644
                                          Console.WriteLine($"Removed online farmhand {idToRemove}; kept in selection catalog.");
                                      }
  
-@@ -937,6 +948,7 @@ namespace HeadlessServer
-                                 while (inc.LengthBits - inc.Position >= 8)
-                                 {
+@@ -939,8 +944,6 @@ namespace HeadlessServer
                                      MockLidgrenMessageUtils.ReadStreamToMessage(stream, incomingMsg);
-+                                    TraceIncoming(incomingMsg);
                                       if (incomingMsg.MessageType is 14 or 30 or 31)
                                       {
-                                          Console.WriteLine($"[Protocol][recv] thread={Environment.CurrentManagedThreadId} farmer={incomingMsg.FarmerID} {ProtocolMessages.DescribeIncomingMessage(incomingMsg)}");
-@@ -1005,7 +1017,8 @@ namespace HeadlessServer
+-                                         Console.WriteLine($"[Protocol][recv] thread={Environment.CurrentManagedThreadId} farmer={incomingMsg.FarmerID} {ProtocolMessages.DescribeIncomingMessage(incomingMsg)}");
+-                                         Console.WriteLine(DescribeNewDayState("before-recv"));
+                                      }
+                                      receivedMessageTypeCounts.TryGetValue(incomingMsg.MessageType, out long msgTypeCount);
+                                      receivedMessageTypeCounts[incomingMsg.MessageType] = msgTypeCount + 1;
+@@ -1005,7 +1008,8 @@ namespace HeadlessServer
                                           // (host and clients alike) would return null without this entry,
                                           // so drops could never be assigned or picked up. The entry is
                                           // synced to all clients through the netWorldState delta.
@@ -1264,7 +1644,7 @@ index 270ecf1..66df7ce 100644
                                           Console.WriteLine($"Registered farmhand {newClientId} in world state farmhandData (Message 2).");
  
                                           // Ensure the farmhand is bound to a cabin before any spawn/pass-out handling.
-@@ -1016,6 +1029,10 @@ namespace HeadlessServer
+@@ -1016,6 +1020,10 @@ namespace HeadlessServer
                                           // home throws KeyNotFoundException inside Farmer.hasPet -> checkForEvents
                                           // and kills festival entry. Repoint it now that the farmer is registered.
                                           RepairFarmerHomeLocations();
@@ -1275,7 +1655,7 @@ index 270ecf1..66df7ce 100644
  
  
                                           // A transport-level Connected status isn't an active player yet. Only
-@@ -1033,6 +1050,9 @@ namespace HeadlessServer
+@@ -1033,6 +1041,9 @@ namespace HeadlessServer
                                               Console.WriteLine($"[HeadlessClock] Resumed: first active farmhand {newClientId} completed handshake.");
                                           }
  
@@ -1285,7 +1665,7 @@ index 270ecf1..66df7ce 100644
                                           // Send ServerIntroduction (Message 1)
                                           Console.WriteLine("Sending ServerIntroduction (Message 1)...");
                                           byte[] hostBytes = WriteObjectFullBytes(Game1.serverHost, newClientId);
-@@ -1045,26 +1065,6 @@ namespace HeadlessServer
+@@ -1045,26 +1056,6 @@ namespace HeadlessServer
                                           server.SendMessage(netIntroMsg, inc.SenderConnection, NetDeliveryMethod.ReliableOrdered);
                                           Console.WriteLine("Sent ServerIntroduction!");
  
@@ -1312,7 +1692,7 @@ index 270ecf1..66df7ce 100644
                                           // Introduce new client to existing clients, and vice versa
                                           foreach (var rootKvp in Game1.otherFarmers.Roots)
                                           {
-@@ -1117,7 +1117,7 @@ namespace HeadlessServer
+@@ -1117,7 +1108,7 @@ namespace HeadlessServer
                                                  GameLocation location = Game1.RequireLocation(name, isStructure);
                                                  if (Game1.IsMasterGame)
                                                  {
@@ -1321,30 +1701,65 @@ index 270ecf1..66df7ce 100644
                                                  }
                                                  farmer.currentLocation = location;
                                                  farmer.Position = new Vector2(x * 64, y * 64 - (farmer.Sprite.getHeight() - 32) + 16);
-@@ -1164,7 +1164,10 @@ namespace HeadlessServer
+@@ -1130,7 +1121,6 @@ namespace HeadlessServer
+                                                 var netLocMsg = server.CreateMessage();
+                                                 MockLidgrenMessageUtils.WriteMessage(locMsg, netLocMsg);
+                                                 server.SendMessage(netLocMsg, inc.SenderConnection, NetDeliveryMethod.ReliableOrdered);
+-                                                Console.WriteLine($"Warp {farmer.UniqueMultiplayerID}: {location.NameOrUniqueName} ({location.GetType().Name}) at {x},{y}, facing={facingDirection}, forcedEvent={warpingForForcedRemoteEvent}; sent canonical location root.");
+                                             }
+                                         }
+                                         catch (Exception ex)
+@@ -1160,18 +1150,17 @@ namespace HeadlessServer
+                                             if (deferToOvernightWorker)
+                                             {
+                                                 deferredOvernightMessages.Enqueue(ProtocolMessages.Clone(incomingMsg));
+-                                                Console.WriteLine($"[Protocol][deferred] type={incomingMsg.MessageType} queued={deferredOvernightMessages.Count}");
                                              }
                                              else if (incomingMsg.MessageType != 19)
                                              {
 +                                                string? chatCommand = incomingMsg.MessageType == 10 ? ReadChatCommand(incomingMsg) : null;
                                                  mp?.processIncomingMessage(incomingMsg);
+-                                                if (incomingMsg.MessageType is 14 or 31)
+-                                                    Console.WriteLine(DescribeNewDayState("after-recv"));
 +                                                if (chatCommand != null)
-+                                                    RunChatCommand(chatCommand);
-                                                 if (incomingMsg.MessageType is 14 or 31)
-                                                     Console.WriteLine(DescribeNewDayState("after-recv"));
++                                                    RunChatCommand(chatCommand, incomingMsg.FarmerID);
                                              }
-@@ -1319,6 +1322,11 @@ namespace HeadlessServer
+                                             if (isReadyMsg && !deferToOvernightWorker && Game1.netReady != null)
+                                             {
+                                                 Game1.netReady.Update();
+-                                                Console.WriteLine($"[Ready31] farmer={incomingMsg.FarmerID} after ready(sleep)={Game1.netReady.GetNumberReady("sleep")} req(sleep)={Game1.netReady.GetNumberRequired("sleep")} isReady={Game1.netReady.IsReady("sleep")}");
+                                             }
+                                             
+                                             // Check if the source farmer has completed customization and needs saving
+@@ -1260,7 +1249,6 @@ namespace HeadlessServer
+                     }
+                     if (Game1.timeOfDay != lastLoggedGameTime)
+                     {
+-                        Console.WriteLine($"Game time advanced: {lastLoggedGameTime} -> {Game1.timeOfDay}");
+                         lastLoggedGameTime = Game1.timeOfDay;
+                     }
+ 
+@@ -1302,7 +1290,6 @@ namespace HeadlessServer
+                              if (currentTime - lastNewDayMonitorMs >= 1000)
+                              {
+                                  lastNewDayMonitorMs = currentTime;
+-                                 Console.WriteLine(DescribeNewDayState("monitor"));
+                              }
+                              // A wedged farmhand must not freeze the roll (and its day-end save)
+                              // forever; see PumpHeadlessNewDayWatchdog.
+@@ -1319,6 +1306,11 @@ namespace HeadlessServer
                                   PumpPendingFarmhandRegistrations();
                                   FlushPendingCustomizationSaves();
                                   DropStaleDeferredOvernightMessages();
 +                                 SaveAllActiveFarmhands();
 +                                 RepairNpcSprites();
-+                                 LogBuildings(Game1.getFarm()); // compare with the lines from joining
++                                 AllowBuildingMoves();
 +                                 if (!Game1.newDay)
 +                                     TrySaveWorldToDisk(); // with fresh farmhand copies and wallets
                               }
                               mp.UpdateEarly();
                               // Vanilla's dedicated-host sleep path (DedicatedServer.HostSleepInBed)
-@@ -1342,10 +1350,12 @@ namespace HeadlessServer
+@@ -1342,6 +1334,7 @@ namespace HeadlessServer
                                }
                               }
                               Game1.netReady?.Update();
@@ -1352,11 +1767,6 @@ index 270ecf1..66df7ce 100644
                               EnsureHeadlessDedicatedHostFlag();
                               PrepareHeadlessHostForSleep();
                               PumpHeadlessFestival();
-                              PumpHeadlessWarp();
-+                             LogServerWritesToFarmhands(); // before they are broadcast
-                              mp.UpdateLate();
-                              // Start the day roll LAST. PumpHeadlessNewDayProcess flips
-                              // headlessNewDayActive synchronously and immediately spawns the worker,
 diff --git a/src/ValleyServer/ServerConfig.cs b/src/ValleyServer/ServerConfig.cs
 index 8428eeb..66f7752 100644
 --- a/src/ValleyServer/ServerConfig.cs
