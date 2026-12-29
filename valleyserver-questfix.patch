@@ -1,0 +1,43 @@
+diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
+index 5b6e57d..ff5df4c 100644
+--- a/src/ValleyServer/Program.Fixes.cs
++++ b/src/ValleyServer/Program.Fixes.cs
+@@ -104,6 +104,16 @@ namespace HeadlessServer
+                 data[id] = new Farmer { UniqueMultiplayerID = id };
+             root.CloneInto(data.FieldDict[id]);
+             data[id].teamRoot = Game1.player.teamRoot;
++            // The farmhand list (Message 9) and EnsureFarmhandsHaveCabins read the catalog. It must
++            // point at this farmer, or an older object overwrites the progress copied above.
++            savedFarmhandCatalog[id] = root.Value;
++        }
++
++        /// <summary>Shows whether the server really holds a farmhand's quests, mail and items.</summary>
++        private static void LogFarmhandProgress(string when, Farmer farmer)
++        {
++            Console.WriteLine($"[Progress] {when} {farmer.Name}: quests=[{string.Join(",", farmer.questLog.Select(q => q.id.Value))}] " +
++                $"mail={farmer.mailReceived.Count} items=[{string.Join(",", farmer.Items.Where(i => i != null).Select(i => i.QualifiedItemId))}]");
+         }
+ 
+         private static void SnapshotOnlineFarmhands()
+@@ -369,6 +379,7 @@ namespace HeadlessServer
+                     continue;
+                 try
+                 {
++                    LogFarmhandProgress("offered", farmhand);
+                     long id = farmhand.UniqueMultiplayerID;
+                     bool hadCabin = Game1.getLocationFromName(farmhand.homeLocation.Value ?? "FarmHouse") is Cabin;
+                     farmhand.teamRoot = Game1.player.teamRoot;
+diff --git a/src/ValleyServer/Program.cs b/src/ValleyServer/Program.cs
+--- a/src/ValleyServer/Program.cs
++++ b/src/ValleyServer/Program.cs
+@@ -908,7 +908,9 @@
+                                     {
+                                         if (Game1.otherFarmers.Roots.TryGetValue(idToRemove, out var leaving) && leaving.Value != null)
+                                         {
+-                                            try { leaving.Value.handleDisconnect(); SnapshotFarmhand(leaving); }
++                                            try { leaving.Value.handleDisconnect(); }
++                                            catch (Exception ex) { Console.WriteLine($"[HeadlessSave] handleDisconnect failed: {ex}"); }
++                                            try { SnapshotFarmhand(leaving); LogFarmhandProgress("left", leaving.Value); } // even if the above failed
+                                             catch (Exception ex) { Console.WriteLine($"[HeadlessSave] Disconnect snapshot failed: {ex}"); }
+                                         }
+                                         Game1.otherFarmers.Roots.Remove(idToRemove);
