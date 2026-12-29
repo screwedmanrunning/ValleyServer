@@ -37,6 +37,12 @@ jobs:
           cd source
           git apply --verbose --recount --ignore-whitespace ../valleyserver-questfix.patch
 
+      - name: Apply festival fix
+        run: |
+          ls -la valleyserver-festivalfix.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-festivalfix.patch
+
       - name: Game content
         run: |
           cd source
