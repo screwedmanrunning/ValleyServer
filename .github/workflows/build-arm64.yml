@@ -31,6 +31,12 @@ jobs:
           cd source
           git apply --verbose --recount --ignore-whitespace ../valleyserver-rainfix.patch
 
+      - name: Apply quest fix
+        run: |
+          ls -la valleyserver-questfix.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-questfix.patch
+
       - name: Game content
         run: |
           cd source
