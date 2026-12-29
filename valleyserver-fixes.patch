@@ -406,10 +406,10 @@ index 8702066..33b4e92 100644
  }
 diff --git a/src/ValleyServer/Program.Buildings.cs b/src/ValleyServer/Program.Buildings.cs
 new file mode 100644
-index 0000000..41de983
+index 0000000..414432f
 --- /dev/null
 +++ b/src/ValleyServer/Program.Buildings.cs
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,166 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -421,14 +421,13 @@ index 0000000..41de983
 +
 +namespace HeadlessServer
 +{
-+    /// <summary>Chat commands !d, !p and !m: demolish, paint and move the building next to a player.</summary>
++    /// <summary>Chat commands !d and !p: demolish or paint the building next to a player.</summary>
 +    partial class Program
 +    {
 +        private const int BuildingReach = 4;
 +        private const string NothingNear = "não achei construção a até 4 tiles. Chegue mais perto.";
 +
 +        private static readonly Dictionary<long, (Guid Building, DateTime Until)> pendingDemolish = new();
-+        private static readonly Dictionary<long, (GameLocation Location, Guid Building, DateTime Until)> pendingMove = new();
 +        private static readonly Dictionary<Guid, int> lastPaint = new();
 +
 +        /// <summary>Hue shift, saturation shift, lightness shift for !p 1 to !p 9.</summary>
@@ -452,12 +451,7 @@ index 0000000..41de983
 +            if (Game1.newDay || Game1.player.team.buildLock.IsLocked())
 +                return "o servidor está ocupado (virada do dia ou menu da Robin). Tente de novo.";
 +
-+            return verb switch
-+            {
-+                "!d" => DemolishNearest(farmer, location),
-+                "!p" => PaintNearest(farmer, location, argument),
-+                _ => MoveSelected(farmer, location, argument)
-+            };
++            return verb == "!d" ? DemolishNearest(farmer, location) : PaintNearest(farmer, location, argument);
 +        }
 +
 +        private static Building? NearestBuilding(GameLocation location, Point tile)
@@ -580,61 +574,14 @@ index 0000000..41de983
 +            TrySaveWorldToDisk();
 +            return $"Pronto: {name} com a cor {choice}.";
 +        }
-+
-+        /// <summary>First !m picks the nearest building, the second puts it in front of the player.</summary>
-+        private static string MoveSelected(Farmer farmer, GameLocation location, string? argument)
-+        {
-+            long id = farmer.UniqueMultiplayerID;
-+            if (argument == "0")
-+            {
-+                pendingMove.Remove(id);
-+                return "mudança cancelada.";
-+            }
-+
-+            if (!pendingMove.TryGetValue(id, out var pending) || pending.Location != location ||
-+                DateTime.UtcNow > pending.Until)
-+            {
-+                Building? near = NearestBuilding(location, farmer.TilePoint);
-+                if (near == null)
-+                    return NothingNear;
-+                pendingMove[id] = (location, near.id.Value, DateTime.UtcNow.AddMinutes(3));
-+                return $"{near.buildingType.Value} selecionada. Vá ao novo lugar, olhe para onde ela vai e digite !m (!m 0 cancela).";
-+            }
-+
-+            Building? building = location.buildings.FirstOrDefault(b => b.id.Value == pending.Building);
-+            if (building == null)
-+            {
-+                pendingMove.Remove(id);
-+                return "a construção selecionada não existe mais.";
-+            }
-+
-+            Point tile = farmer.TilePoint;
-+            int width = building.tilesWide.Value, height = building.tilesHigh.Value;
-+            Vector2 target = farmer.FacingDirection switch
-+            {
-+                0 => new Vector2(tile.X - width / 2, tile.Y - height),
-+                1 => new Vector2(tile.X + 2, tile.Y - height / 2),
-+                2 => new Vector2(tile.X - width / 2, tile.Y + 2),
-+                _ => new Vector2(tile.X - width - 1, tile.Y - height / 2)
-+            };
-+
-+            string name = building.buildingType.Value;
-+            if (!location.buildStructure(building, target, farmer, false)) // the game's own space check
-+                return $"{name}: não cabe aí. Limpe o terreno na sua frente ou escolha outro lugar (!m 0 cancela).";
-+
-+            Game1.player.team.SendBuildingMovedEvent(location, building);
-+            pendingMove.Remove(id);
-+            TrySaveWorldToDisk();
-+            return $"Pronto: {name} movida.";
-+        }
 +    }
 +}
 diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
 new file mode 100644
-index 0000000..05540bf
+index 0000000..5b6e57d
 --- /dev/null
 +++ b/src/ValleyServer/Program.Fixes.cs
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,542 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Linq;
@@ -1133,7 +1080,6 @@ index 0000000..05540bf
 +            {
 +                case "!d":
 +                case "!p":
-+                case "!m":
 +                    if (!Game1.otherFarmers.ContainsKey(senderId))
 +                        return;
 +                    Farmer sender = Game1.otherFarmers[senderId];
@@ -1146,9 +1092,6 @@ index 0000000..05540bf
 +                        Console.WriteLine($"[Chat] '{command}' failed: {ex}");
 +                        reply = "O comando falhou; veja o log do servidor.";
 +                    }
-+                    break;
-+                case "!h":
-+                    reply = "!d demolir, !p (0-9) pintar, !m mover, !save, !stop, !sync, !furniture, !npcs";
 +                    break;
 +                case "!save":
 +                    ForceWorldSave();
@@ -1182,7 +1125,7 @@ index 0000000..05540bf
 +    }
 +}
 diff --git a/src/ValleyServer/Program.Helpers.cs b/src/ValleyServer/Program.Helpers.cs
-index 1f456ec..8c44090 100644
+index 1f456ec..7dfa310 100644
 --- a/src/ValleyServer/Program.Helpers.cs
 +++ b/src/ValleyServer/Program.Helpers.cs
 @@ -81,6 +81,7 @@ namespace HeadlessServer
@@ -1513,7 +1456,14 @@ index 1f456ec..8c44090 100644
          }
  
          /// <summary>
-@@ -1766,6 +1571,17 @@ namespace HeadlessServer
+@@ -1760,12 +1565,24 @@ namespace HeadlessServer
+             string savesFolder = StardewValley.Program.GetSavesFolder();
+             string slotFolderName = string.Empty;
+             bool loadPumpStarted = false;
++            PrepareSaveLoadingWithoutSdl();
+             try
+             {
+                 if (!Directory.Exists(savesFolder))
                      return false;
  
                  slotFolderName = ServerConfig.Current.Paths.SaveSlotName;
@@ -1531,7 +1481,17 @@ index 1f456ec..8c44090 100644
                  if (string.IsNullOrWhiteSpace(slotFolderName))
                  {
                      // Auto-detect: the newest slot folder for the configured farm name,
-@@ -2070,7 +1886,7 @@ namespace HeadlessServer
+@@ -1883,6 +1700,9 @@ namespace HeadlessServer
+                     while (loader != null && loader.MoveNext())
+                     {
+                         steps++;
++                        // The loader ends by applying these; if null it calls new Options().
++                        if (SaveGame.loaded != null)
++                            SaveGame.loaded.options ??= Game1.options;
+                     }
+                     Console.WriteLine($"[HeadlessSave] World load finished ({steps} steps): day={Game1.dayOfMonth} year={Game1.year} season={Game1.season} " +
+                         $"locations={Game1.locations.Count} farmhands={Game1.netWorldState.Value.farmhandData.Count()} host={Game1.player?.Name}");
+@@ -2070,7 +1890,7 @@ namespace HeadlessServer
                  // unique id itself; getLoadEnumerator strips everything after "_").
                  if (Game1.player != null && string.IsNullOrEmpty(Game1.player.slotName))
                      Game1.SetSaveName(ServerConfig.Current.World.FarmName);
@@ -1540,6 +1500,65 @@ index 1f456ec..8c44090 100644
                  IEnumerator<int>? saver = SaveGame.Save();
                  int steps = 0;
                  while (saver != null && saver.MoveNext())
+diff --git a/src/ValleyServer/Program.SaveOptions.cs b/src/ValleyServer/Program.SaveOptions.cs
+new file mode 100644
+index 0000000..7c2b9de
+--- /dev/null
++++ b/src/ValleyServer/Program.SaveOptions.cs
+@@ -0,0 +1,53 @@
++using System;
++using System.Collections.Generic;
++using System.Reflection;
++using System.Xml.Serialization;
++using StardewValley;
++using StardewValley.Quests;
++using StardewValley.SaveSerialization;
++using StardewValley.TerrainFeatures;
++
++namespace HeadlessServer
++{
++    /// <summary>
++    /// Lets the game's own save loader run without SDL. The Options constructor asks SDL for the
++    /// display modes, so the loader must never call it.
++    /// </summary>
++    partial class Program
++    {
++        private static bool saveLoadingPrepared;
++
++        private static void PrepareSaveLoadingWithoutSdl()
++        {
++            if (saveLoadingPrepared)
++                return;
++
++            // Skip the <options> elements. A save written without them is still a normal save:
++            // the game creates default options when they are absent.
++            var overrides = new XmlAttributeOverrides();
++            overrides.Add(typeof(SaveGame), nameof(SaveGame.options), new XmlAttributes { XmlIgnore = true });
++            overrides.Add(typeof(SaveGame), nameof(SaveGame.splitscreenOptions), new XmlAttributes { XmlIgnore = true });
++
++            // Same extra types as SaveGame's own serializer.
++            var serializer = new XmlSerializer(typeof(SaveGame), overrides,
++                new[] { typeof(Character), typeof(GameLocation), typeof(Item), typeof(Quest), typeof(TerrainFeature) },
++                null, null);
++
++            var lookup = typeof(SaveSerializer)
++                    .GetField("_serializerLookup", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null)
++                    as Dictionary<Type, XmlSerializer>
++                ?? throw new MissingFieldException(nameof(SaveSerializer), "_serializerLookup");
++            lookup[typeof(SaveGame)] = serializer;
++            SaveGame.serializer = serializer;
++
++            // The loader also writes the default options file, using a serializer that only the
++            // (never run) constructor would have created on our instance.
++            FieldInfo field = typeof(Options).GetField("defaultSettingsSerializer",
++                    BindingFlags.Instance | BindingFlags.NonPublic)
++                ?? throw new MissingFieldException(nameof(Options), "defaultSettingsSerializer");
++            field.SetValue(Game1.options, new XmlSerializer(typeof(Options)));
++
++            saveLoadingPrepared = true;
++        }
++    }
++}
 diff --git a/src/ValleyServer/Program.cs b/src/ValleyServer/Program.cs
 index 270ecf1..4c2fdc6 100644
 --- a/src/ValleyServer/Program.cs
