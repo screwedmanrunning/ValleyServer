@@ -1,0 +1,121 @@
+diff --git a/src/ValleyServer/Program.FestivalFix.cs b/src/ValleyServer/Program.FestivalFix.cs
+new file mode 100644
+index 0000000..7839a8c
+--- /dev/null
++++ b/src/ValleyServer/Program.FestivalFix.cs
+@@ -0,0 +1,88 @@
++using System;
++using System.Collections;
++using System.Linq;
++using System.Reflection;
++using StardewValley;
++using StardewValley.Menus;
++
++namespace HeadlessServer
++{
++    /// <summary>
++    /// With a dedicated host, a farmhand's "yes" to Lewis waits on the "MainEvent_&lt;eventId&gt;"
++    /// ready check. Vanilla's host only answers it from inside its own running event, and the event
++    /// script has more gates (waitForOtherPlayers, festivalEnd). This host runs no event updates,
++    /// so vote straight from the ready checks.
++    /// </summary>
++    partial class Program
++    {
++        private static string? festivalEndedDay;
++
++        private static void PumpFestivalReadyChecks()
++        {
++            if (Game1.netReady == null || !Game1.HasDedicatedHost || headlessNewDayActive || Game1.newDay ||
++                clientConnections.Count == 0 || !Utility.isFestivalDay())
++                return;
++            try
++            {
++                if (Game1.netReady.GetType().GetField("ReadyChecks", BindingFlags.Instance | BindingFlags.NonPublic)
++                        ?.GetValue(Game1.netReady) is not IDictionary checks)
++                    return;
++
++                foreach (string id in checks.Keys.Cast<string>().ToList())
++                {
++                    if (id is "sleep" or "ready_for_save" or "wakeup" || Game1.netReady.IsReady(id))
++                        continue;
++                    // Same rule as DedicatedServer.CheckOthersReady: only the host is missing.
++                    int ready = Game1.netReady.GetNumberReady(id);
++                    if (ready > 0 && ready >= Game1.netReady.GetNumberRequired(id) - 1)
++                    {
++                        Game1.netReady.SetLocalReady(id, true);
++                        Console.WriteLine($"[Festival] Host is ready for '{id}'.");
++                    }
++                }
++
++                string today = $"{Game1.year}:{Game1.currentSeason}{Game1.dayOfMonth}";
++                if (festivalEndedDay != today && checks.Contains("festivalEnd") && Game1.netReady.IsReady("festivalEnd"))
++                {
++                    festivalEndedDay = today;
++                    EndHeadlessFestival();
++                }
++            }
++            catch (Exception ex) { Console.WriteLine($"[Festival] Ready-check pump failed: {ex}"); }
++        }
++
++        /// <summary>The host half of Event.exitEvent: leave the event and move the world clock.</summary>
++        private static void EndHeadlessFestival()
++        {
++            if (Game1.activeClickableMenu is ReadyCheckDialog)
++                Game1.activeClickableMenu = null;
++            if (Game1.currentLocation?.currentEvent is { isFestival: true })
++                Game1.currentLocation.currentEvent = null;
++            Game1.eventUp = false;
++            Game1.player.CanMove = true;
++            Game1.whereIsTodaysFest = null; // don't warp the host back in
++
++            int end = Game1.currentSeason + Game1.dayOfMonth is "summer28" or "fall27" ? 2400 : 2200;
++            if (Game1.timeOfDay < end)
++            {
++                int minutes = Utility.CalculateMinutesBetweenTimes(Game1.timeOfDay, end);
++                Game1.timeOfDay = end;
++                Utility.ForEachLocation(location => { location.passTimeForObjects(minutes); return true; });
++            }
++            Game1.netWorldState.Value.UpdateFromGame1();
++            Console.WriteLine($"[Festival] Festival finished; time is now {Game1.timeOfDay}.");
++        }
++
++        /// <summary>Chat contingency: every client already inside the festival starts the main event.</summary>
++        private static string ForceFestivalMainEvent()
++        {
++            if (!Utility.isFestivalDay())
++                return "Hoje não há festival.";
++            if (typeof(Game1).GetField("multiplayer", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
++                    ?.GetValue(null) is not Multiplayer multiplayer)
++                return "Não foi possível iniciar; veja o log do servidor.";
++            multiplayer.sendServerToClientsMessage("festivalEvent");
++            return "Início da atividade do festival enviado a quem está no festival.";
++        }
++    }
++}
+diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
+index ff5df4c..5e429df 100644
+--- a/src/ValleyServer/Program.Fixes.cs
++++ b/src/ValleyServer/Program.Fixes.cs
+@@ -537,6 +537,10 @@ namespace HeadlessServer
+                     Game1.player.teamRoot.MarkReassigned(); // next UpdateLate sends absolute values
+                     reply = "Carteira sincronizada.";
+                     break;
++                case "!event":
++                case "!festival":
++                    reply = ForceFestivalMainEvent();
++                    break;
+                 default:
+                     return;
+             }
+diff --git a/src/ValleyServer/Program.cs b/src/ValleyServer/Program.cs
+index d93dacf..e718c61 100644
+--- a/src/ValleyServer/Program.cs
++++ b/src/ValleyServer/Program.cs
+@@ -1339,6 +1339,7 @@ namespace HeadlessServer
+                              PumpTeamUpdate(); // build/chest locks and farmhand requests
+                              EnsureHeadlessDedicatedHostFlag();
+                              PrepareHeadlessHostForSleep();
++                             PumpFestivalReadyChecks(); // before the pump confirms any host dialog
+                              PumpHeadlessFestival();
+                              PumpHeadlessWarp();
+                              mp.UpdateLate();
