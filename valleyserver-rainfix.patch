@@ -1,0 +1,117 @@
+diff --git a/src/ValleyServer/Program.WeatherFix.cs b/src/ValleyServer/Program.WeatherFix.cs
+new file mode 100644
+--- /dev/null
++++ b/src/ValleyServer/Program.WeatherFix.cs
+@@ -0,0 +1,96 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Threading;
++using StardewValley;
++using StardewValley.TerrainFeatures;
++
++namespace HeadlessServer
++{
++    /// <summary>Makes the new day's weather match the forecast shown the night before.</summary>
++    partial class Program
++    {
++        /// <summary>Call before the overnight coroutine starts.</summary>
++        private static Dictionary<string, string> CaptureForecast()
++        {
++            var forecast = new Dictionary<string, string>();
++            try
++            {
++                foreach (string id in Game1.locationContextData.Keys.ToList())
++                    forecast[id] = Game1.netWorldState.Value.GetWeatherForLocation(id).WeatherForTomorrow;
++                if (!string.IsNullOrEmpty(Game1.weatherForTomorrow))
++                    forecast["Default"] = Game1.weatherForTomorrow; // what the TV shows
++            }
++            catch (Exception ex) { Console.WriteLine($"[Weather] Capture failed: {ex}"); }
++            return forecast;
++        }
++
++        /// <summary>Call after the coroutine, before the save and before clients are released.</summary>
++        private static void ApplyForecast(Dictionary<string, string> forecast)
++        {
++            try
++            {
++                bool corrected = false;
++                foreach (var (id, previous) in forecast)
++                {
++                    if (string.IsNullOrEmpty(previous))
++                        continue;
++                    // Festivals and forced days still win, as in the vanilla TV forecast.
++                    string wanted = id == "Default"
++                        ? Game1.getWeatherModificationsForDate(Game1.Date, previous)
++                        : previous;
++                    var weather = Game1.netWorldState.Value.GetWeatherForLocation(id);
++                    bool rain = wanted is "Rain" or "Storm" or "GreenRain";
++                    bool ok = weather.IsRaining == rain &&
++                              weather.IsSnowing == (wanted == "Snow") &&
++                              weather.IsLightning == (wanted == "Storm") &&
++                              weather.IsGreenRain == (wanted == "GreenRain") &&
++                              weather.IsDebrisWeather == (wanted == "Wind");
++                    Console.WriteLine($"[Weather] {id}: forecast={wanted} game={weather.Weather} " +
++                                      $"raining={weather.IsRaining} fix={!ok} tomorrow={weather.WeatherForTomorrow}");
++                    if (ok)
++                        continue;
++                    weather.Weather = wanted;
++                    weather.IsRaining = rain;
++                    weather.IsSnowing = wanted == "Snow";
++                    weather.IsLightning = wanted == "Storm";
++                    weather.IsGreenRain = wanted == "GreenRain";
++                    weather.IsDebrisWeather = wanted == "Wind";
++                    corrected = true;
++                }
++
++                var today = Game1.netWorldState.Value.GetWeatherForLocation("Default");
++                Game1.isRaining = today.IsRaining;
++                Game1.isSnowing = today.IsSnowing;
++                Game1.isLightning = today.IsLightning;
++                Game1.isGreenRain = today.IsGreenRain;
++                Game1.isDebrisWeather = today.IsDebrisWeather;
++                Game1.updateWeatherIcon();
++                Game1.netWorldState.Value.UpdateFromGame1();
++
++                if (corrected)
++                    WaterCropsInRain(); // DayUpdate already ran with the wrong weather
++            }
++            catch (Exception ex) { Console.WriteLine($"[Weather] Apply failed: {ex}"); }
++
++            // Give the main loop time to broadcast the world delta before the wake-up signals.
++            Thread.Sleep(500);
++        }
++
++        private static void WaterCropsInRain()
++        {
++            Utility.ForEachLocation(location =>
++            {
++                if (location.IsOutdoors && location.IsRainingHere())
++                {
++                    foreach (TerrainFeature feature in location.terrainFeatures.Values)
++                    {
++                        if (feature is HoeDirt dirt && dirt.state.Value == HoeDirt.dry)
++                            dirt.state.Value = HoeDirt.watered;
++                    }
++                }
++                return true;
++            });
++        }
++    }
++}
+diff --git a/src/ValleyServer/Program.Helpers.cs b/src/ValleyServer/Program.Helpers.cs
+--- a/src/ValleyServer/Program.Helpers.cs
++++ b/src/ValleyServer/Program.Helpers.cs
+@@ -742,4 +742,5 @@ namespace HeadlessServer
+             IEnumerator<int>? iterator = enumerator;
++            var forecast = CaptureForecast(); // before the roll overwrites it
+             Game1.newDay = true;
+             headlessNewDayActive = true;
+             headlessNewDayThread = new Thread(() =>
+@@ -758,4 +759,6 @@ namespace HeadlessServer
+ 
++                    ApplyForecast(forecast);
++
+                     // On dedicated/headless server, SaveGameMenu UI is bypassed, so ensure
+                     // save synchronization flags and finish signals are sent to client farmhands.
+                     // Vanilla persists the whole world during the SaveGameMenu that this host
