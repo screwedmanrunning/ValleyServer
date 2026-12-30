@@ -49,6 +49,12 @@ jobs:
           cd source
           git apply --verbose --recount --ignore-whitespace ../valleyserver-petstatefix.patch
 
+      - name: Apply sound fix
+        run: |
+          ls -la valleyserver-soundfix.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-soundfix.patch
+
       - name: Game content
         run: |
           cd source
