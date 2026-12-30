@@ -1,0 +1,230 @@
+diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
+--- a/src/ValleyServer/Program.Fixes.cs
++++ b/src/ValleyServer/Program.Fixes.cs
+@@ -535,7 +535,14 @@ namespace HeadlessServer
+                     break;
+                 case "!sync":
+                     Game1.player.teamRoot.MarkReassigned(); // next UpdateLate sends absolute values
+-                    reply = "Carteira sincronizada.";
++                    reply = "Carteira sincronizada." + DescribeServerPosition(senderId);
++                    break;
++                case "!pet":
++                    reply = RunPetCommand(senderId, parts);
++                    break;
++                case "!rename":
++                case "!rn":
++                    reply = RenamePet(senderId, parts);
+                     break;
+                 case "!event":
+                 case "!festival":
+diff --git a/src/ValleyServer/Program.PetStateFix.cs b/src/ValleyServer/Program.PetStateFix.cs
+new file mode 100644
+--- /dev/null
++++ b/src/ValleyServer/Program.PetStateFix.cs
+@@ -0,0 +1,195 @@
++using System;
++using System.Linq;
++using StardewValley;
++using StardewValley.Buildings;
++using StardewValley.Characters;
++
++namespace HeadlessServer
++{
++    /// <summary>Clears leftover host event state, resyncs farmers after waking; manual pet commands.</summary>
++    partial class Program
++    {
++        private static int petFixDay = -1;
++        private static long petFixNextCheckMs;
++        private static bool hostStateWasStuck;
++
++        private static void PumpPetStateFix()
++        {
++            if (headlessNewDayActive || Game1.newDay || clientConnections.Count == 0)
++                return;
++            try
++            {
++                int today = Game1.Date.TotalDays;
++                if (today != petFixDay)
++                {
++                    bool wokeUp = petFixDay >= 0; // not on the first tick after startup
++                    petFixDay = today;
++                    if (wokeUp)
++                    {
++                        ClearStuckHostState();
++                        ResyncFarmersAfterSleep();
++                    }
++                }
++
++                long now = Environment.TickCount64;
++                if (now < petFixNextCheckMs)
++                    return;
++                petFixNextCheckMs = now + 2000;
++
++                // Clear only what is still there on the next check.
++                bool stuck = IsHostStateStuck();
++                if (stuck && hostStateWasStuck)
++                    ClearStuckHostState();
++                hostStateWasStuck = stuck;
++            }
++            catch (Exception ex) { Console.WriteLine($"[PetState] {ex}"); }
++        }
++
++        /// <summary>This host runs no event updates, so outside festivals an event can never end.</summary>
++        private static bool IsHostStateStuck()
++        {
++            return !Utility.isFestivalDay() &&
++                   (Game1.eventUp || Game1.currentLocation?.currentEvent != null ||
++                    Game1.whereIsTodaysFest != null || !Game1.player.CanMove);
++        }
++
++        private static void ClearStuckHostState()
++        {
++            if (!IsHostStateStuck())
++                return;
++            Console.WriteLine($"[PetState] Clearing host state: eventUp={Game1.eventUp} " +
++                              $"event={Game1.currentLocation?.currentEvent?.id ?? "none"} " +
++                              $"festival={Game1.whereIsTodaysFest ?? "none"} canMove={Game1.player.CanMove}");
++            if (Game1.currentLocation != null)
++                Game1.currentLocation.currentEvent = null;
++            Game1.eventUp = false;
++            Game1.whereIsTodaysFest = null;
++            Game1.player.CanMove = true;
++        }
++
++        /// <summary>
++        /// Chest locks and item pickup only work in the map where the server believes the farmer is.
++        /// Right after the night that is the bed, as in the client's own wake-up logic.
++        /// </summary>
++        private static void ResyncFarmersAfterSleep()
++        {
++            foreach (Farmer farmer in Game1.otherFarmers.Values.ToList())
++            {
++                if (!farmer.isCustomized.Value)
++                    continue;
++                string before = DescribePosition(farmer);
++                string bed = farmer.lastSleepLocation.Value;
++                if (farmer.currentLocation?.NameOrUniqueName != bed)
++                {
++                    PlaceAtClientSpawnPoint(farmer);
++                    farmer.position.Field.ResetNewestReceivedChangeVersion(); // keep accepting client moves
++                }
++                Console.WriteLine($"[PetState] Woke up {farmer.Name}: server had {before}, now {DescribePosition(farmer)}, bed={bed}.");
++            }
++        }
++
++        private static string DescribePosition(Farmer farmer)
++        {
++            return $"{farmer.currentLocation?.NameOrUniqueName ?? "nowhere"} ({farmer.TilePoint.X},{farmer.TilePoint.Y})";
++        }
++
++        private static string DescribeServerPosition(long id)
++        {
++            return Game1.otherFarmers.TryGetValue(id, out Farmer farmer)
++                ? $" O servidor vê você em {DescribePosition(farmer)}."
++                : "";
++        }
++
++        private static Pet? FindPet()
++        {
++            Pet? found = null;
++            Utility.ForEachLocation(location =>
++            {
++                found = location.characters.OfType<Pet>().FirstOrDefault();
++                return found == null; // false stops the search
++            }, includeInteriors: true, includeGenerated: false);
++            return found;
++        }
++
++        /// <summary>!pet [gato|cachorro] [nome]</summary>
++        private static string RunPetCommand(long senderId, string[] parts)
++        {
++            if (!Game1.otherFarmers.TryGetValue(senderId, out Farmer sender))
++                return "Jogador não encontrado.";
++            if (Game1.newDay)
++                return "Espere o dia virar e tente de novo.";
++
++            string? type = null;
++            if (parts.Length > 1)
++            {
++                type = parts[1] switch { "gato" or "cat" => "Cat", "cachorro" or "dog" => "Dog", _ => null };
++                if (type == null)
++                    return "Use: !pet gato Nome, ou !pet cachorro Nome.";
++            }
++            try
++            {
++                return AdoptPet(sender, type, parts.Length > 2 ? string.Join(" ", parts.Skip(2)) : null);
++            }
++            catch (Exception ex)
++            {
++                Console.WriteLine($"[Pet] Adoption failed: {ex}");
++                return "Não consegui criar o pet; veja o log do servidor.";
++            }
++        }
++
++        /// <summary>!rename nome (or !rn). The pet belongs to the farm, so any farmhand may rename it.</summary>
++        private static string RenamePet(long senderId, string[] parts)
++        {
++            if (!Game1.otherFarmers.TryGetValue(senderId, out Farmer sender))
++                return "Jogador não encontrado.";
++            if (Game1.newDay)
++                return "Espere o dia virar e tente de novo.";
++            if (FindPet() is not Pet pet)
++                return "Não há pet na fazenda para renomear.";
++            if (parts.Length < 2)
++                return "Use: !rename NovoNome";
++
++            string name = string.Join(" ", parts.Skip(1));
++            name = char.ToUpper(name[0]) + name.Substring(1); // chat commands arrive in lower case
++            pet.Name = name;
++            pet.displayName = name;
++            TrySaveWorldToDisk();
++            Console.WriteLine($"[Pet] Pet renamed to {name} by {sender.Name}");
++            return $"Pet renomeado para: {name}.";
++        }
++
++        /// <summary>Same steps as the host's side of vanilla's naming question (Event.hostActionNamePet).</summary>
++        private static string AdoptPet(Farmer? chooser, string? type, string? name)
++        {
++            if (FindPet() is Pet existing)
++                return $"Já existe um pet: {existing.Name}, em {existing.currentLocation?.NameOrUniqueName}.";
++
++            // The invisible host never chose a pet, so use a player's choice from character creation.
++            chooser ??= Game1.otherFarmers.Values.FirstOrDefault(f => f.isCustomized.Value);
++            if (chooser == null)
++                return "Nenhum jogador conectado para escolher o pet.";
++            type ??= chooser.whichPetType;
++            string breed = type == chooser.whichPetType ? chooser.whichPetBreed : "0";
++            if (string.IsNullOrWhiteSpace(name))
++                name = type == "Dog" ? "Rex" : "Mimi";
++            else
++                name = char.ToUpper(name[0]) + name.Substring(1); // chat commands arrive in lower case
++
++            Game1.player.whichPetType = type;
++            Game1.player.whichPetBreed = breed;
++            var pet = new Pet(68, 13, breed, type);
++            pet.warpToFarmHouse(Game1.player);
++            pet.Name = name;
++            pet.displayName = name;
++            foreach (Building building in Game1.getFarm().buildings)
++            {
++                if (building is PetBowl bowl && !bowl.HasPet())
++                {
++                    bowl.AssignPet(pet);
++                    break;
++                }
++            }
++            return $"Pet adotado: {name} ({(type == "Dog" ? "cachorro" : "gato")}), em {pet.currentLocation?.NameOrUniqueName}.";
++        }
++    }
++}
+diff --git a/src/ValleyServer/Program.cs b/src/ValleyServer/Program.cs
+--- a/src/ValleyServer/Program.cs
++++ b/src/ValleyServer/Program.cs
+@@ -1340,6 +1340,7 @@
+                              EnsureHeadlessDedicatedHostFlag();
+                              PrepareHeadlessHostForSleep();
+                              PumpFestivalReadyChecks(); // before the pump confirms any host dialog
++                             PumpPetStateFix();
+                              PumpHeadlessFestival();
+                              PumpHeadlessWarp();
+                              mp.UpdateLate();
