@@ -43,6 +43,12 @@ jobs:
           cd source
           git apply --verbose --recount --ignore-whitespace ../valleyserver-festivalfix.patch
 
+      - name: Apply petstate fix
+        run: |
+          ls -la valleyserver-petstatefix.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-petstatefix.patch
+
       - name: Game content
         run: |
           cd source
