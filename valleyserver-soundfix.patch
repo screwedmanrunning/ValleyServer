@@ -1,0 +1,101 @@
+diff --git a/src/ValleyServer/Program.Helpers.cs b/src/ValleyServer/Program.Helpers.cs
+index 8c2e322..f8745c8 100644
+--- a/src/ValleyServer/Program.Helpers.cs
++++ b/src/ValleyServer/Program.Helpers.cs
+@@ -139,7 +139,7 @@ namespace HeadlessServer
+                     bool shouldUpdate = location.farmers.Any();
+                     if (shouldUpdate)
+                     {
+-                        location.UpdateWhenCurrentLocation(simulationTime);
++                        UpdateOccupiedLocation(location, simulationTime);
+                     }
+                     location.updateEvenIfFarmerIsntHere(simulationTime);
+                 }
+diff --git a/src/ValleyServer/Program.SoundFix.cs b/src/ValleyServer/Program.SoundFix.cs
+new file mode 100644
+index 0000000..4cb3f85
+--- /dev/null
++++ b/src/ValleyServer/Program.SoundFix.cs
+@@ -0,0 +1,82 @@
++using System;
++using System.Collections;
++using System.Linq;
++using System.Reflection;
++using Microsoft.Xna.Framework;
++using StardewValley;
++using StardewValley.BellsAndWhistles;
++
++namespace HeadlessServer
++{
++    /// <summary>
++    /// AmbientLocationSounds.update throws on a headless host once a location registers a sound (a lit
++    /// fireplace), which aborts UpdateWhenCurrentLocation. Nobody hears the server, so it is disarmed.
++    /// </summary>
++    partial class Program
++    {
++        private static bool ambientPrepared, ambientFailureLogged, ambientStillThrowingLogged;
++        private static int ambientRemovalLogs;
++        private static FieldInfo? ambientSounds, ambientTimer;
++
++        private static void UpdateOccupiedLocation(GameLocation location, GameTime time)
++        {
++            NeutralizeAmbientSounds();
++            try
++            {
++                location.UpdateWhenCurrentLocation(time);
++            }
++            catch (Exception ex) when (ex.StackTrace?.Contains("AmbientLocationSounds") == true)
++            {
++                // Fallback: swallow only this failure, so updateEvenIfFarmerIsntHere still runs.
++                if (!ambientStillThrowingLogged)
++                {
++                    ambientStillThrowingLogged = true;
++                    Console.WriteLine($"[AmbientSounds] still throwing: {ex.GetType().Name} at {location.NameOrUniqueName}\n" +
++                                      string.Join("\n", ex.StackTrace!.Split('\n').Take(3)));
++                }
++            }
++        }
++
++        private static void NeutralizeAmbientSounds()
++        {
++            try
++            {
++                bool first = !ambientPrepared;
++                if (first)
++                {
++                    ambientPrepared = true;
++                    const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
++                    Type type = typeof(AmbientLocationSounds);
++                    ambientSounds = type.GetField("sounds", flags);
++                    ambientTimer = type.GetField("updateTimer", flags);
++                    int? count = (ambientSounds?.GetValue(null) as ICollection)?.Count;
++                    int? cues = (type.GetField("shortestDistanceForCue", flags)?.GetValue(null) as Array)?.Length;
++                    Console.WriteLine($"[AmbientSounds] before: fields={string.Join(",", type.GetFields(flags).Select(f => f.Name))}, " +
++                                      $"counts=sounds:{count?.ToString() ?? "null"} shortestDistanceForCue:{cues?.ToString() ?? "null"}");
++                    if (ambientSounds == null || ambientTimer == null)
++                        Console.WriteLine("[AmbientSounds] !! failed: field 'sounds' or 'updateTimer' not found");
++                }
++
++                // While the timer is positive, update() skips all the audio work, even for a sound
++                // registered later in this same location update.
++                ambientTimer?.SetValue(null, int.MaxValue);
++
++                if (ambientSounds?.GetValue(null) is IDictionary sounds)
++                {
++                    int removed = sounds.Count;
++                    sounds.Clear(); // an empty list makes update() return on its first line
++                    if (first || (removed > 0 && ambientRemovalLogs++ < 10))
++                        Console.WriteLine($"[AmbientSounds] after: neutralized ({removed} itens removidos)");
++                }
++            }
++            catch (Exception ex)
++            {
++                if (!ambientFailureLogged)
++                {
++                    ambientFailureLogged = true;
++                    Console.WriteLine($"[AmbientSounds] !! could not neutralize: {ex.Message}");
++                }
++            }
++        }
++    }
++}
