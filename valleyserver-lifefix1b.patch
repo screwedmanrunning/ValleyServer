@@ -1,0 +1,128 @@
+diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
+--- a/src/ValleyServer/Program.Fixes.cs
++++ b/src/ValleyServer/Program.Fixes.cs
+@@ -68,6 +68,7 @@ namespace HeadlessServer
+             BindFarmhandsToHostTeam();
+             EnsureFarmhandsHaveCabins();
+             ApplyWalletMode();
++            ApplyYear1Guarantee();
+             Console.WriteLine($"[Furniture] Fixed the sprite rectangle of {RepairFurnitureRects()} item(s).");
+             RestoreStarterFurniture(includePartial: false);
+             try { Game1.AddNPCs(); } // a freshly generated world never ran this
+@@ -556,6 +557,10 @@ namespace HeadlessServer
+                 case "!filhos":
+                     reply = RunChoiceCommand(() => RunChildrenCommand(senderId, parts));
+                     break;
++                case "!setpet":
++                case "!spet":
++                    reply = RunChoiceCommand(() => RunSetPetCommand(senderId, parts));
++                    break;
+                 default:
+                     return;
+             }
+diff --git a/src/ValleyServer/Program.LifeFix.cs b/src/ValleyServer/Program.LifeFix.cs
+new file mode 100644
+--- /dev/null
++++ b/src/ValleyServer/Program.LifeFix.cs
+@@ -0,0 +1,101 @@
++using System;
++using System.Linq;
++using StardewValley;
++using StardewValley.Buildings;
++using StardewValley.Characters;
++
++namespace HeadlessServer
++{
++    /// <summary>Year 1 completion guarantee and changes to the existing pet.</summary>
++    partial class Program
++    {
++        /// <summary>
++        /// The new-game option "Guarantee Year 1 Completable": cart visits left until red cabbage
++        /// seeds are guaranteed. -1 means not set; any other value in a save is kept.
++        /// </summary>
++        private static void ApplyYear1Guarantee()
++        {
++            if (!ServerConfig.Current.World.GuaranteeYear1Completable ||
++                Game1.netWorldState.Value.VisitsUntilY1Guarantee != -1)
++                return;
++            int visits = Game1.random.Next(2, 31);
++            Game1.netWorldState.Value.VisitsUntilY1Guarantee = visits;
++            Console.WriteLine($"[CC] GuaranteeYear1Completable enabled: VisitsUntilY1Guarantee={visits}");
++        }
++
++        /// <summary>!setpet, or !setpet gato|cachorro raça [nome] (or !spet)</summary>
++        private static string RunSetPetCommand(long senderId, string[] parts)
++        {
++            const string usage = "Use: !setpet gato|cachorro <raça> [Nome]";
++            if (!Game1.otherFarmers.TryGetValue(senderId, out Farmer sender))
++                return "Jogador não encontrado.";
++            if (Game1.newDay)
++                return "Espere o dia virar e tente de novo.";
++            if (FindPet() is not Pet pet)
++                return "Não há pet na fazenda. Para adotar: !pet gato|cachorro <raça> <Nome>.";
++            if (parts.Length == 1)
++                return $"Pet atual: {DescribePet(pet)}. {usage}";
++
++            string? type = parts[1] switch { "gato" or "cat" => "Cat", "cachorro" or "dog" => "Dog", _ => null };
++            if (type == null)
++                return usage;
++            var breeds = PetBreeds(type);
++            if (parts.Length < 3 || !int.TryParse(parts[2], out int number) || number < 1 || number > breeds.Count)
++                return $"Raça inválida. Use 1 a {breeds.Count}. {usage}";
++            string breed = breeds[number - 1].Id;
++
++            Game1.player.whichPetType = type;
++            Game1.player.whichPetBreed = breed;
++            if (pet.petType.Value == type)
++            {
++                pet.whichBreed.Value = breed;
++                pet.reloadSprite(true);
++            }
++            else
++                pet = ReplacePet(pet, type, breed);
++
++            if (parts.Length > 3)
++            {
++                string name = string.Join(" ", parts.Skip(3));
++                name = char.ToUpper(name[0]) + name.Substring(1); // chat commands arrive in lower case
++                pet.Name = name;
++                pet.displayName = name;
++            }
++            TrySaveWorldToDisk();
++            Console.WriteLine($"[Pet] {sender.Name} changed the pet: {DescribePet(pet)}");
++            return $"Pet atualizado: {DescribePet(pet)}.";
++        }
++
++        /// <summary>A pet of another type takes the old one's name and bowl.</summary>
++        private static Pet ReplacePet(Pet old, string type, string breed)
++        {
++            var pet = new Pet(68, 13, breed, type); // built first, so a failure keeps the old pet
++            PetBowl? bowl = Game1.getFarm().buildings.OfType<PetBowl>()
++                .FirstOrDefault(b => b.petId.Value == old.petId.Value);
++
++            Utility.ForEachLocation(location =>
++            {
++                location.characters.Remove(old);
++                return true;
++            }, includeInteriors: true, includeGenerated: false);
++            if (bowl != null)
++                bowl.petId.Value = Guid.Empty;
++
++            pet.warpToFarmHouse(Game1.player);
++            pet.Name = old.Name;
++            pet.displayName = old.displayName;
++            bowl ??= Game1.getFarm().buildings.OfType<PetBowl>().FirstOrDefault(b => !b.HasPet());
++            bowl?.AssignPet(pet);
++            return pet;
++        }
++
++        private static string DescribePet(Pet pet)
++        {
++            string type = pet.petType.Value;
++            int number = PetBreeds(type).FindIndex(b => b.Id == pet.whichBreed.Value) + 1;
++            string kind = type == "Cat" ? "gato" : type == "Dog" ? "cachorro" : type;
++            return $"{pet.Name}, {kind}, raça {(number > 0 ? number.ToString() : pet.whichBreed.Value)}, " +
++                   $"em {pet.currentLocation?.NameOrUniqueName ?? "local desconhecido"} ({pet.TilePoint.X},{pet.TilePoint.Y})";
++        }
++    }
++}

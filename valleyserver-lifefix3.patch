@@ -1,0 +1,81 @@
+diff --git a/src/ValleyServer/Program.Helpers.cs b/src/ValleyServer/Program.Helpers.cs
+--- a/src/ValleyServer/Program.Helpers.cs
++++ b/src/ValleyServer/Program.Helpers.cs
+@@ -141,5 +141,6 @@ namespace HeadlessServer
+                     {
+                         UpdateOccupiedLocation(location, simulationTime);
+                     }
+                     location.updateEvenIfFarmerIsntHere(simulationTime);
++                    PumpLifeFix3(location);
+                 }
+diff --git a/src/ValleyServer/Program.LifeFix3.cs b/src/ValleyServer/Program.LifeFix3.cs
+new file mode 100644
+--- /dev/null
++++ b/src/ValleyServer/Program.LifeFix3.cs
+@@ -0,0 +1,66 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Reflection;
++using StardewValley;
++using StardewValley.Locations;
++
++namespace HeadlessServer
++{
++    /// <summary>NPC schedules on the headless host, and the traveling cart (Forest state, not an NPC).</summary>
++    partial class Program
++    {
++        private static readonly Dictionary<NPC, (int Stamp, string Where)> npcRoutine = new();
++        private static int cartCheckedDay = -1, npcStatusStamp;
++
++        private static void PumpLifeFix3(GameLocation location)
++        {
++            if (Game1.newDay)
++                return;
++
++            // The cart is set up in resetSharedState, which vanilla runs on player entry on the host only.
++            if (location is Forest forest && cartCheckedDay != Game1.Date.TotalDays)
++            {
++                cartCheckedDay = Game1.Date.TotalDays;
++                try
++                {
++                    if (forest.travelingMerchantDay != forest.ShouldTravelingMerchantVisitToday())
++                    {
++                        typeof(Forest).GetMethod("resetSharedState",
++                            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)!.Invoke(forest, null);
++                        Console.WriteLine($"[TravelingCart] Cart in Forest: {forest.travelingMerchantDay}.");
++                    }
++                }
++                catch (Exception ex) { Console.WriteLine($"[TravelingCart] failed: {ex}"); }
++            }
++
++            // Once per NPC for each in-game time change.
++            int stamp = Game1.Date.TotalDays * 10000 + Game1.timeOfDay;
++            if (Game1.timeOfDay % 100 == 0 && npcStatusStamp != stamp)
++            {
++                npcStatusStamp = stamp; // false here means NPCs cannot walk
++                Console.WriteLine($"[NpcSchedule] {Game1.timeOfDay}: shouldTimePass={Game1.shouldTimePass(false)}");
++            }
++            foreach (NPC npc in location.characters.ToList())
++            {
++                if (npc == null || !npc.IsVillager || npc.IsInvisible)
++                    continue;
++                bool seen = npcRoutine.TryGetValue(npc, out var last);
++                if (seen && last.Stamp == stamp)
++                    continue;
++                string where = $"{location.NameOrUniqueName} {npc.TilePoint}";
++                npcRoutine[npc] = (stamp, where);
++                if (seen && last.Where != where)
++                    Console.WriteLine($"[NpcSchedule] {npc.Name} in {location.NameOrUniqueName}: moved to {npc.TilePoint}");
++                try
++                {
++                    // Routes start at the NPC's home, so a missing schedule is only loaded at 6:00.
++                    if (npc.Schedule == null && Game1.timeOfDay == 600 && npc.TryLoadSchedule())
++                        Console.WriteLine($"[NpcSchedule] {npc.Name}: schedule was missing; loaded.");
++                    npc.checkSchedule(Game1.timeOfDay);
++                }
++                catch (Exception ex) { Console.WriteLine($"[NpcSchedule] {npc.Name}: {ex.Message}"); }
++            }
++        }
++    }
++}
