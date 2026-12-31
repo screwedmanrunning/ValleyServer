@@ -1,0 +1,260 @@
+diff --git a/src/ValleyServer/Program.Choices.cs b/src/ValleyServer/Program.Choices.cs
+new file mode 100644
+index 0000000..0d69498
+--- /dev/null
++++ b/src/ValleyServer/Program.Choices.cs
+@@ -0,0 +1,161 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using Microsoft.Xna.Framework;
++using StardewValley;
++using StardewValley.Characters;
++using StardewValley.GameData.Pets;
++using StardewValley.Locations;
++
++namespace HeadlessServer
++{
++    /// <summary>Chat commands for choices the invisible host never makes: farm cave, pet breed, children.</summary>
++    partial class Program
++    {
++        // Values of Farmer.caveChoice, as set by Event.hostActionChooseCave.
++        private const int CaveBats = 1;
++        private const int CaveMushrooms = 2;
++
++        private static string CaveName(int choice) =>
++            choice == CaveMushrooms ? "Cogumelos" : choice == CaveBats ? "Morcegos" : "nenhuma";
++
++        /// <summary>!cave [cogumelo|morcego] or !cave trocar [cogumelo|morcego]. Changing is free.</summary>
++        private static string RunCaveCommand(long senderId, string[] parts)
++        {
++            const string usage = "Use: !cave cogumelo ou !cave morcego. Para trocar: !cave trocar cogumelo|morcego (grátis).";
++            if (!Game1.otherFarmers.TryGetValue(senderId, out Farmer sender))
++                return "Jogador não encontrado.";
++            if (Game1.newDay)
++                return "Espere o dia virar e tente de novo.";
++
++            int current = Game1.MasterPlayer.caveChoice.Value;
++            if (parts.Length == 1)
++                return $"Caverna atual: {CaveName(current)}. {usage}";
++
++            bool swap = parts[1] == "trocar";
++            string word = swap ? (parts.Length > 2 ? parts[2] : "") : parts[1];
++            int wanted = word switch
++            {
++                "cogumelo" or "cogumelos" or "mushroom" or "mushrooms" => CaveMushrooms,
++                "morcego" or "morcegos" or "bat" or "bats" => CaveBats,
++                _ => 0
++            };
++            if (wanted == 0)
++                return usage;
++            if (current == wanted)
++                return $"A caverna já é de {CaveName(current)}.";
++            if (current != 0 && !swap)
++                return $"A caverna é de {CaveName(current)}. Para trocar: !cave trocar {word}.";
++
++            uint earned = Math.Max(sender.totalMoneyEarned, Game1.player.totalMoneyEarned);
++            if (current == 0 && ServerConfig.Current.World.CaveRequiresEarnings && earned < 25000)
++                return $"A caverna libera com 25.000g de ganhos totais (atual: {earned}g).";
++
++            var cave = Game1.RequireLocation<FarmCave>("FarmCave", false);
++            if (current == CaveMushrooms)
++            {
++                // Only what setUpMushroomHouse placed: its boxes have fragility 2, its dehydrator sits at 10,5.
++                var placed = cave.objects.Pairs
++                    .Where(p => (p.Value.QualifiedItemId == "(BC)128" && p.Value.fragility.Value == 2) ||
++                                (p.Value.QualifiedItemId == "(BC)Dehydrator" && p.Key == new Vector2(10f, 5f)))
++                    .ToList();
++                if (placed.Any(p => p.Value.readyForHarvest.Value ||
++                                    (p.Value.QualifiedItemId == "(BC)Dehydrator" && p.Value.heldObject.Value != null)))
++                    return "Colete o que está nas caixas e no desidratador da caverna antes de trocar.";
++                foreach (var pair in placed)
++                    cave.objects.Remove(pair.Key);
++            }
++            else if (current == CaveBats)
++            {
++                foreach (Vector2 tile in cave.objects.Pairs.Where(p => p.Value.IsSpawnedObject).Select(p => p.Key).ToList())
++                    cave.objects.Remove(tile);
++            }
++
++            Game1.MasterPlayer.caveChoice.Value = wanted;
++            if (wanted == CaveMushrooms)
++                cave.setUpMushroomHouse();
++            TrySaveWorldToDisk();
++            Console.WriteLine($"[Cave] {sender.Name} chose {CaveName(wanted)} (was {CaveName(current)}).");
++            return wanted == CaveMushrooms
++                ? "Caverna de Cogumelos: as caixas já estão lá e produzem com os dias."
++                : "Caverna de Morcegos: as frutas aparecem nos próximos dias.";
++        }
++
++        private static List<PetBreed> PetBreeds(string type) =>
++            Pet.TryGetData(type, out PetData data) && data.Breeds != null ? data.Breeds : new List<PetBreed>();
++
++        /// <summary>The game has no breed names, only portraits, so breeds are numbered in data order.</summary>
++        private static string DescribePetBreeds() =>
++            $"Gatos: raças 1 a {PetBreeds("Cat").Count}. Cachorros: raças 1 a {PetBreeds("Dog").Count} " +
++            "(mesma ordem dos retratos na criação do personagem). " +
++            "Use: !pet gato <raça> <Nome> ou !pet cachorro <raça> <Nome>";
++
++        /// <summary>!children [force [nome]] (or !filhos)</summary>
++        private static string RunChildrenCommand(long senderId, string[] parts)
++        {
++            if (!Game1.otherFarmers.TryGetValue(senderId, out Farmer sender))
++                return "Jogador não encontrado.";
++            if (Game1.newDay)
++                return "Espere o dia virar e tente de novo.";
++
++            NPC spouse = sender.getSpouse();
++            long? partner = Game1.player.team.GetSpouse(sender.UniqueMultiplayerID);
++            if (spouse == null && partner == null)
++                return "Você não é casado(a).";
++
++            FarmHouse home = Utility.getHomeOfFarmer(sender);
++            if (home == null)
++                return "Não achei a sua casa.";
++            Friendship friendship = sender.GetSpouseFriendship();
++            int children = home.getChildren().Count;
++            bool pending = friendship?.NextBirthingDate != null;
++            string partnerName = spouse?.displayName ?? Game1.GetPlayer(partner!.Value)?.Name ?? "outro jogador";
++            string state = $"cônjuge={partnerName}, corações={(friendship?.Points ?? 0) / 250}, " +
++                           $"dias casado={sender.GetDaysMarried()}, melhoria da casa={home.upgradeLevel}, " +
++                           $"berço={(home.cribStyle.Value > 0 ? "sim" : "não")}, filhos={children}, " +
++                           $"bebê a caminho={(pending ? "sim" : "não")}" +
++                           (spouse != null ? $", pode ter filho agora={(spouse.canGetPregnant() ? "sim" : "não")}" : "");
++            Console.WriteLine($"[Children] {sender.Name}: {state}");
++
++            if (parts.Length == 1)
++                return state + ".";
++            if (parts[1] == "test")
++                return "A pergunta é sorteada no SEU jogo ao dormir em casa; o servidor não consegue forçá-la. " +
++                       "Para criar um filho direto: !children force Nome.";
++            if (parts[1] != "force")
++                return "Use: !children, ou !children force Nome.";
++
++            if (home.upgradeLevel < 2)
++                return "A casa precisa da segunda melhoria (quarto das crianças).";
++            if (children >= 2)
++                return "Limite de 2 filhos atingido.";
++            if (pending)
++                return "Já há um bebê a caminho.";
++
++            bool male = Game1.random.NextDouble() < 0.5;
++            string name = parts.Length > 2 ? string.Join(" ", parts.Skip(2)) : male ? "bento" : "bia";
++            name = char.ToUpper(name[0]) + name.Substring(1); // chat commands arrive in lower case
++            while (Utility.getAllCharacters().Any(c => c.Name == name))
++                name += " "; // names must be unique, as in vanilla
++
++            // Same steps as vanilla's birth event.
++            var child = new Child(name, male, sender.hasDarkSkin(), sender);
++            child.Age = 0;
++            child.Position = new Vector2(16f, 4f) * 64f + new Vector2(0f, -24f);
++            home.characters.Add(child);
++            TrySaveWorldToDisk();
++            Console.WriteLine($"[Children] {sender.Name}: created {name} in {home.NameOrUniqueName}.");
++            return $"{(male ? "Menino" : "Menina")} criado(a): {name.Trim()}.";
++        }
++
++        private static string RunChoiceCommand(Func<string> command)
++        {
++            try { return command(); }
++            catch (Exception ex)
++            {
++                Console.WriteLine($"[Choices] {ex}");
++                return "O comando falhou; veja o log do servidor.";
++            }
++        }
++    }
++}
+diff --git a/src/ValleyServer/Program.Fixes.cs b/src/ValleyServer/Program.Fixes.cs
+index ebeafe0..1f69b3c 100644
+--- a/src/ValleyServer/Program.Fixes.cs
++++ b/src/ValleyServer/Program.Fixes.cs
+@@ -548,6 +548,14 @@ namespace HeadlessServer
+                 case "!festival":
+                     reply = ForceFestivalMainEvent();
+                     break;
++                case "!cave":
++                case "!caverna":
++                    reply = RunChoiceCommand(() => RunCaveCommand(senderId, parts));
++                    break;
++                case "!children":
++                case "!filhos":
++                    reply = RunChoiceCommand(() => RunChildrenCommand(senderId, parts));
++                    break;
+                 default:
+                     return;
+             }
+diff --git a/src/ValleyServer/Program.PetStateFix.cs b/src/ValleyServer/Program.PetStateFix.cs
+index 9c09ce5..a8e106c 100644
+--- a/src/ValleyServer/Program.PetStateFix.cs
++++ b/src/ValleyServer/Program.PetStateFix.cs
+@@ -111,7 +111,7 @@ namespace HeadlessServer
+             return found;
+         }
+ 
+-        /// <summary>!pet [gato|cachorro] [nome]</summary>
++        /// <summary>!pet, or !pet gato|cachorro [raça] [nome]</summary>
+         private static string RunPetCommand(long senderId, string[] parts)
+         {
+             if (!Game1.otherFarmers.TryGetValue(senderId, out Farmer sender))
+@@ -119,6 +119,9 @@ namespace HeadlessServer
+             if (Game1.newDay)
+                 return "Espere o dia virar e tente de novo.";
+ 
++            if (parts.Length == 1)
++                return DescribePetBreeds();
++
+             string? type = null;
+             if (parts.Length > 1)
+             {
+@@ -128,7 +131,17 @@ namespace HeadlessServer
+             }
+             try
+             {
+-                return AdoptPet(sender, type, parts.Length > 2 ? string.Join(" ", parts.Skip(2)) : null);
++                string? breed = null;
++                int nameStart = 2;
++                if (type != null && parts.Length > 2 && int.TryParse(parts[2], out int number))
++                {
++                    var breeds = PetBreeds(type);
++                    if (number < 1 || number > breeds.Count)
++                        return $"Raça inválida. Use 1 a {breeds.Count} (veja !pet sem argumento).";
++                    breed = breeds[number - 1].Id;
++                    nameStart = 3;
++                }
++                return AdoptPet(sender, type, parts.Length > nameStart ? string.Join(" ", parts.Skip(nameStart)) : null, breed);
+             }
+             catch (Exception ex)
+             {
+@@ -159,7 +172,7 @@ namespace HeadlessServer
+         }
+ 
+         /// <summary>Same steps as the host's side of vanilla's naming question (Event.hostActionNamePet).</summary>
+-        private static string AdoptPet(Farmer? chooser, string? type, string? name)
++        private static string AdoptPet(Farmer? chooser, string? type, string? name, string? requestedBreed = null)
+         {
+             if (FindPet() is Pet existing)
+                 return $"Já existe um pet: {existing.Name}, em {existing.currentLocation?.NameOrUniqueName}.";
+@@ -169,7 +182,7 @@ namespace HeadlessServer
+             if (chooser == null)
+                 return "Nenhum jogador conectado para escolher o pet.";
+             type ??= chooser.whichPetType;
+-            string breed = type == chooser.whichPetType ? chooser.whichPetBreed : "0";
++            string breed = requestedBreed ?? (type == chooser.whichPetType ? chooser.whichPetBreed : "0");
+             if (string.IsNullOrWhiteSpace(name))
+                 name = type == "Dog" ? "Rex" : "Mimi";
+             else
+diff --git a/src/ValleyServer/ServerConfig.cs b/src/ValleyServer/ServerConfig.cs
+index 66f7752..f7f29a3 100644
+--- a/src/ValleyServer/ServerConfig.cs
++++ b/src/ValleyServer/ServerConfig.cs
+@@ -92,6 +92,9 @@ namespace HeadlessServer
+ 
+             /// <summary>Lets players type !save, !stop, !furniture, !npcs and !sync in game chat.</summary>
+             public bool ChatCommands { get; set; } = true;
++
++            /// <summary>!cave needs 25,000g of total earnings, as in vanilla; false skips the check.</summary>
++            public bool CaveRequiresEarnings { get; set; } = true;
+         }
+ 
+         /// <summary>Simulation pacing.</summary>
