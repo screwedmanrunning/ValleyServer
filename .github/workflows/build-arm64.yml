@@ -55,6 +55,12 @@ jobs:
           cd source
           git apply --verbose --recount --ignore-whitespace ../valleyserver-soundfix.patch
 
+      - name: Apply choices fix
+        run: |
+          ls -la valleyserver-choicesfix.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-choicesfix.patch
+
       - name: Game content
         run: |
           cd source
