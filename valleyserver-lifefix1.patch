@@ -1,0 +1,13 @@
+diff --git a/src/ValleyServer/ServerConfig.cs b/src/ValleyServer/ServerConfig.cs
+--- a/src/ValleyServer/ServerConfig.cs
++++ b/src/ValleyServer/ServerConfig.cs
+@@ -95,6 +95,9 @@ namespace HeadlessServer
+ 
+             /// <summary>!cave needs 25,000g of total earnings, as in vanilla; false skips the check.</summary>
+             public bool CaveRequiresEarnings { get; set; } = true;
++
++            /// <summary>If true, sets VisitsUntilY1Guarantee to random 2..30 on new world creation.</summary>
++            public bool GuaranteeYear1Completable { get; set; } = false;
+         }
+ 
+         /// <summary>Simulation pacing.</summary>
