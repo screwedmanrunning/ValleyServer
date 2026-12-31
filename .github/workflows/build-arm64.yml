@@ -61,6 +61,30 @@ jobs:
           cd source
           git apply --verbose --recount --ignore-whitespace ../valleyserver-choicesfix.patch
 
+      - name: Apply lifefix1
+        run: |
+          ls -la valleyserver-lifefix1.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-lifefix1.patch
+
+      - name: Apply lifefix2
+        run: |
+          ls -la valleyserver-lifefix2.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-lifefix2.patch
+
+      - name: Apply lifefix3
+        run: |
+          ls -la valleyserver-lifefix3.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-lifefix3.patch
+
+      - name: Apply lifefix1b
+        run: |
+          ls -la valleyserver-lifefix1b.patch
+          cd source
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-lifefix1b.patch
+
       - name: Game content
         run: |
           cd source
