@@ -67,11 +67,11 @@ jobs:
           cd source
           git apply --verbose --recount --ignore-whitespace ../valleyserver-lifefix1.patch
 
-      - name: Apply lifefix2
+      - name: Apply lifefix2fix
         run: |
-          ls -la valleyserver-lifefix2.patch
+          ls -la valleyserver-lifefix2fix.patch
           cd source
-          git apply --verbose --recount --ignore-whitespace ../valleyserver-lifefix2.patch
+          git apply --verbose --recount --ignore-whitespace ../valleyserver-lifefix2fix.patch
 
       - name: Apply lifefix3
         run: |
